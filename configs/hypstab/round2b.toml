@@ -1,0 +1,28 @@
+# Round 2b of Decision 14 (students, 2026-11-29): denoiser package "paper" vs "ours" at the best k per network
+# from round 2a (GPU, f417636, one seed; diffusion validation AUC): Cora k = 100 (0.914), Cora-structure k = 50
+# (0.738). delta made no difference in 2a (<= 0.006) -> 0.4 (paper appendix I, current). 3 seeds (students):
+# the differences of interest (~0.01) are close to the seed-to-seed spread (round 1: ~0.005 each way).
+# Same script and protocol as round 2a (scripts/hypstab_round2.py; validation only). k is chosen per network on
+# the command line (--k), one network at a time (the GPU laptop shut down with two parallel runs, 2026-11-29):
+#   python scripts/hypstab_round2.py --plan configs/hypstab/round2b.toml --only cora --k 100 --run-dir artifacts/round2b_cora --zip
+#   python scripts/hypstab_round2.py --plan configs/hypstab/round2b.toml --only cora_structure --k 50 --run-dir artifacts/round2b_cora_structure --zip
+# Seed 0 of "ours" repeats the 2a combination (a GPU reproducibility check of 2a).
+
+[round]
+seeds = [0, 1, 2]
+k_values = [50, 100]                           # round 2a best: Cora 100, Cora-structure 50 (select with --k)
+deltas = [0.4]
+
+[[network]]
+name = "cora"
+
+[[network]]
+name = "cora_structure"
+
+[[denoiser_package]]
+name = "ours"                                  # = the base configs (lr 1e-3 as upstream diff.py, 5000 epochs)
+overrides = { "denoiser.learning_rate" = 0.001, "denoiser.epochs" = 5000 }
+
+[[denoiser_package]]
+name = "paper"                                 # HypDiff paper appendix I: lr 1e-4, 10,000 epochs
+overrides = { "denoiser.learning_rate" = 0.0001, "denoiser.epochs" = 10000 }

@@ -187,3 +187,22 @@ def test_resumed_encoder_and_communities_give_identical_results(r2, tmp_path):
     second = r2.main(args + ["--run-dir", str(tmp_path / "b"), "--resume"])
     for key in ("diffusion_auc", "clamp_only_auc", "no_diffusion_auc"):
         assert second[0][key] == pytest.approx(first[0][key], abs=1e-12)
+
+
+def test_round2b_plan(r2):
+    plan = r2.load_plan(CONFIGS / "round2b.toml")
+    assert plan["round"]["seeds"] == [0, 1, 2] and plan["round"]["deltas"] == [0.4]
+    packages = {p["name"]: p["overrides"] for p in plan["denoiser_package"]}
+    assert packages == {"ours": {"denoiser.learning_rate": 0.001, "denoiser.epochs": 5000},
+                        "paper": {"denoiser.learning_rate": 0.0001, "denoiser.epochs": 10000}}
+    for network, k in (("cora", 100), ("cora_structure", 50)):
+        jobs = r2.build_jobs(plan, CONFIGS, only=[network], ks=[k])
+        assert [j["seed_index"] for j in jobs] == [0, 1, 2]
+        for job in jobs:
+            assert [c["id"] for c in job["combinations"]] == [f"k{k}__d0.4__ours", f"k{k}__d0.4__paper"]
+            paper = config_from_dict(job["combinations"][1]["raw"]).denoiser
+            assert (paper.learning_rate, paper.epochs) == (1e-4, 10000)
+    # seed 0 / "ours" = the round-2a combination exactly
+    a = r2.build_jobs(r2.load_plan(PLAN), CONFIGS, only=["cora"], ks=[100], deltas=[0.4])[0]["combinations"][0]
+    b = r2.build_jobs(plan, CONFIGS, only=["cora"], ks=[100])[0]["combinations"][0]
+    assert a["raw"] == b["raw"]
