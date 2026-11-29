@@ -1,0 +1,39 @@
+# Round 2 of Decision 14 (students, 2026-11-29): number of communities k and radial delta, per network,
+# WITH the denoiser. Validation protocol only (train graph as input; validation edges vs validation negatives;
+# pool edges / control pairs never read). Selection criterion: diffusion validation AUC (AUC of the mean
+# probability over recovery.reconstructions draws, hypstab/evaluation/validation.py); no_diffusion and
+# clamp_only are reported next to it.
+# Encoder = the round-1 recipe already in configs/hypstab/<network>.toml (commit 7e62a2e), trained ONCE per
+# network and seed and reused for every (k, delta, package). K-means runs ONCE per (network, seed, k) and is
+# shared by both deltas (the communities do not depend on delta).
+# Seeds: replicate 0 = the config seeds; r >= 1 = hypstab.experiment.models.member_seed for the encoder,
+# community and denoiser seeds (as round 1 / ensemble members). Students 2026-11-29: ONE seed first; more seeds
+# can be added later for the best combinations with --seeds / --k / --delta (finished results are kept).
+# Run (from the repository root, on the GPU laptop; one network per window, separate run dirs):
+#   python scripts/hypstab_round2.py --plan configs/hypstab/round2.toml --only cora --run-dir artifacts/round2_cora --zip
+#   python scripts/hypstab_round2.py --plan configs/hypstab/round2.toml --only cora_structure --run-dir artifacts/round2_cora_structure --zip
+# Resumable (--resume). --smoke: tiny check of the whole loop.
+
+[round]
+seeds = [0]                                    # replicate indices (students: one seed first)
+k_values = [3, 7, 20, 50, 100, 200, 500]       # paper appendix I.1 / I.2 (k up to 500, k = 200), upstream k = 3,
+                                               # ours 7 (same list as round 1)
+deltas = [0.4, 0.5]                            # paper appendix I (0.4) vs paper Settings (0.5)
+
+[[network]]
+name = "cora"
+
+[[network]]
+name = "cora_structure"
+
+[[network]]
+name = "sbm"
+
+[[network]]
+name = "ba"
+
+# Denoiser packages. Round 2a: "ours" only (= the base configs: lr 1e-3 as upstream diff.py, 5000 epochs).
+# Round 2b adds "paper" (paper appendix I: lr 1e-4, 10,000 epochs) at the best (k, delta) per network.
+[[denoiser_package]]
+name = "ours"
+overrides = { "denoiser.learning_rate" = 0.001, "denoiser.epochs" = 5000 }
