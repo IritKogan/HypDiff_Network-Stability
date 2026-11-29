@@ -50,7 +50,11 @@ def tiny_config(raw: dict, **encoder):
     raw = copy.deepcopy(raw)
     raw["run"]["device"] = "cpu"
     raw["split"]["control_pairs"] = 60
-    raw["encoder"].update({"dim": 16, "max_epochs": 80, "patience": 25, "dropout": 0.2, **encoder})
+    # Mechanism tests: a small encoder with the training settings these tests were written for (the
+    # 2026-11-16 values, no edge drop); the main configs' recipe (2026-11-29) is tested in test_encoder_edge_drop.
+    previous = {"learning_rate": 0.01, "weight_decay": 5e-4, "edge_drop_mode": "none", "edge_drop_fraction": 0.0,
+                "adjacency_norm": "symmetric", "grad_clip_norm": 0.0}
+    raw["encoder"].update({"dim": 16, "max_epochs": 80, "patience": 25, "dropout": 0.2, **previous, **encoder})
     return config_from_dict(raw)
 
 

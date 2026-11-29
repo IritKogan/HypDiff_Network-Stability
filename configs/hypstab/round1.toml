@@ -33,10 +33,12 @@ features = ["identity", "identity_degree"]
 
 # Encoder packages (Decision 14 item 6). "paper": HypDiff paper Settings (dim 256, lr 0.001, L2 1e-5) and, where
 # the paper is silent, the upstream code (dropout 0.2 config.py; row-normalised adjacency data_utils.process;
-# per-parameter gradient clip 10 lp_train.py). "ours": the base configs unchanged (2026-11-16 validation sweep).
+# per-parameter gradient clip 10 lp_train.py). "ours": the 2026-11-16 validation-sweep values = the base configs
+# as they were when round 1 ran (commit 1d7d1ff). Written out explicitly since the base configs now use the
+# paper package + 2% edge drop (students, 2026-11-29), so that this plan still describes round 1 exactly.
 [[package]]
 name = "ours"
-overrides = {}
+overrides = { "encoder.dim" = 128, "encoder.learning_rate" = 0.01, "encoder.weight_decay" = 0.0005, "encoder.dropout" = 0.7, "encoder.adjacency_norm" = "symmetric", "encoder.grad_clip_norm" = 0.0 }
 
 [[package]]
 name = "paper"

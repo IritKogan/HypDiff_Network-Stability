@@ -74,7 +74,8 @@ def test_each_variant_changes_only_its_keys(variants):
             assert (enc.dim, enc.learning_rate, enc.weight_decay, enc.dropout, enc.adjacency_norm,
                     enc.grad_clip_norm) == (256, 0.001, 1e-5, 0.2, "row", 10.0)
         else:
-            assert (enc.dim, enc.adjacency_norm, enc.grad_clip_norm) == (base["encoder"]["dim"], "symmetric", 0.0)
+            assert (enc.dim, enc.learning_rate, enc.weight_decay, enc.dropout, enc.adjacency_norm,
+                    enc.grad_clip_norm) == (128, 0.01, 0.0005, 0.7, "symmetric", 0.0)
         expected = {"none": ("none", 0.0), "fixed02": ("fixed", 0.02), "uniform04": ("uniform", 0.4)}
         assert (enc.edge_drop_mode, enc.edge_drop_fraction) == expected[v["edge_drop"]]
         assert enc.seed == member_seed(base["encoder"]["seed"], v["seed_index"])

@@ -82,7 +82,9 @@ def test_synthetic_configs_differ_from_cora_only_in_name_and_dataset(name, datas
     with (CONFIGS / f"{name}.toml").open("rb") as handle:
         other = tomllib.load(handle)
     assert other["data"]["dataset"] == dataset and other["run"]["name"] == name
+    assert other["data"]["features"] == "identity"   # 2026-11-29: explicit (= "original" for SBM / BA)
     other["data"]["dataset"], other["run"]["name"] = cora["data"]["dataset"], cora["run"]["name"]
+    other["data"]["features"] = cora["data"]["features"]
     assert other == cora
     config = load_config(CONFIGS / f"{name}.toml")
     graph = load_graph(config.data.dataset, config.data.root, config.data.download, config.synthetic)

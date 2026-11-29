@@ -34,10 +34,15 @@ def drop_config(raw: dict, mode: str, fraction: float, loss: str = "dropped", **
 
 
 @pytest.mark.parametrize("name", ["cora", "cora_structure", "sbm", "ba"])
-def test_main_configs_keep_the_original_training(name):
+def test_main_configs_use_the_chosen_recipe(name):
+    """Students 2026-11-29 (round 1): one recipe for all networks = paper package + 2% edge drop."""
     with (REPO_ROOT / "configs" / "hypstab" / f"{name}.toml").open("rb") as handle:
-        enc = config_from_dict(tomllib.load(handle)).encoder
-    assert (enc.edge_drop_mode, enc.edge_drop_fraction, enc.edge_drop_loss) == ("none", 0.0, "dropped")
+        config = config_from_dict(tomllib.load(handle))
+    enc = config.encoder
+    assert (enc.dim, enc.learning_rate, enc.weight_decay, enc.dropout) == (256, 0.001, 1e-5, 0.2)
+    assert (enc.adjacency_norm, enc.grad_clip_norm) == ("row", 10.0)
+    assert (enc.edge_drop_mode, enc.edge_drop_fraction, enc.edge_drop_loss) == ("fixed", 0.02, "dropped")
+    assert config.data.features == ("original" if name == "cora" else "identity")
 
 
 @pytest.mark.parametrize(
@@ -237,13 +242,6 @@ def test_norm_and_clip_validated(raw, key, value, message):
     raw["encoder"][key] = value
     with pytest.raises(ConfigError, match=message):
         config_from_dict(raw)
-
-
-@pytest.mark.parametrize("name", ["cora", "cora_structure", "sbm", "ba"])
-def test_main_configs_keep_symmetric_norm_and_no_clip(name):
-    with (REPO_ROOT / "configs" / "hypstab" / f"{name}.toml").open("rb") as handle:
-        enc = config_from_dict(tomllib.load(handle)).encoder
-    assert (enc.adjacency_norm, enc.grad_clip_norm) == ("symmetric", 0.0)
 
 
 def test_row_norm_reaches_every_encoding(raw, monkeypatch):
