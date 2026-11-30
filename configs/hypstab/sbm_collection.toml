@@ -36,7 +36,9 @@ test_graphs = 50
 # ([upstream] [I_n, (degree + 1) / n]): with shuffled node order the identity columns are random ids and the encoder
 # did not generalise to new graphs (validation AUC 0.56 vs common neighbours 0.58, spectral 0.68, true blocks 0.75).
 mode = "laplacian_degree"
-pe_dim = 8                               # k [NO SOURCE]
+pe_dim = 4                               # k, chosen on validation (2026-11-30, GTX 1660 Ti, a2e8bb6, best validation
+                                         # AUC): 4 -> 0.676, 5 -> 0.667, 8 -> 0.637, 16 -> 0.636 (spectral reference
+                                         # 0.677, common neighbours 0.581, true blocks 0.751)
 pe_augment = "sign"                      # TRAINING only: "sign" = random sign per graph and column [Dwivedi et al.
                                          # 2020]; "rotation" = random orthogonal k x k matrix per graph [NO SOURCE];
                                          # "none". CPU check 2026-11-30 (400 graphs, 100 epochs, validation AUC):
