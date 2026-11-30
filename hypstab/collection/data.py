@@ -1,0 +1,149 @@
+"""SBM graph collection, graph-level split and node features (Decision 15, stages 1-2).
+
+Stage 1 - collection: ``collection.graphs`` independent SBM graphs, each drawn with the torch_geometric
+generator (as hypstab/data/synthetic.py, Decision 2) from its own seed SeedSequence([collection.seed, g]);
+``blocks`` equal blocks of ``nodes_per_block`` nodes, p_in inside a block, p_out between blocks. PyG numbers
+the nodes block by block, so with identity features the node number would reveal the block: with
+``shuffle_nodes`` every graph's nodes are relabelled by its own random permutation
+(SeedSequence([collection.seed, g, 1])). The block labels are kept ONLY for analysis (within / between-block
+edges, oracle value); no model input is ever built from them.
+
+Graph-level split: one permutation of the graph indices (split.seed) -> train / validation / test graphs
+(sorted inside each part). Validation / test graphs are never used in training (leakage rule).
+
+Stage 2 - features: computed from the edges the model SEES (a complete train graph, or a damaged graph at
+repair time), never from removed edges: "identity" = I_n; "identity_degree" = upstream HypDiff graph-level
+recipe [I_n, (degree + 1) / n] (hypstab/data/features.identity_degree_features).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from hypstab.collection.config import CollectionSection, GraphSplitSection
+from hypstab.data.features import identity_degree_features
+from hypstab.data.split import canonical_edges
+from hypstab.data.synthetic import _canonical, _seeded
+
+
+@dataclass(frozen=True)
+class CollectionGraph:
+    index: int
+    node_count: int
+    edges: np.ndarray            # (m, 2) int64, source < target, canonical order
+    blocks: np.ndarray           # (n,) int64 - ANALYSIS ONLY, never a model input
+
+
+@dataclass(frozen=True)
+class GraphSplit:
+    train: np.ndarray
+    validation: np.ndarray
+    test: np.ndarray
+
+    def part_of(self, graph_index: int) -> str:
+        for name in ("train", "validation", "test"):
+            if graph_index in getattr(self, name):
+                return name
+        raise KeyError(graph_index)
+
+
+def graph_seed(collection_seed: int, graph_index: int, stream: int = 0) -> int:
+    words = [collection_seed, graph_index] + ([stream] if stream else [])
+    return int(np.random.SeedSequence(words).generate_state(1, dtype=np.uint32)[0])
+
+
+def generate_sbm_graph(section: CollectionSection, graph_index: int) -> CollectionGraph:
+    from torch_geometric.utils import stochastic_blockmodel_graph
+
+    n = section.nodes
+    probs = torch.full((section.blocks, section.blocks), float(section.p_out))
+    probs.fill_diagonal_(float(section.p_in))
+    edge_index = _seeded(graph_seed(section.seed, graph_index),
+                         lambda: stochastic_blockmodel_graph([section.nodes_per_block] * section.blocks,
+                                                             probs, directed=False))
+    edges = _canonical(edge_index, n)
+    blocks = np.repeat(np.arange(section.blocks, dtype=np.int64), section.nodes_per_block)
+    if section.shuffle_nodes:
+        # new_label[old] = permutation[old]
+        permutation = np.random.default_rng(graph_seed(section.seed, graph_index, stream=1)).permutation(n)
+        edges = canonical_edges(permutation[edges], n)
+        relabelled = np.empty_like(blocks)
+        relabelled[permutation] = blocks
+        blocks = relabelled
+    return CollectionGraph(index=graph_index, node_count=n, edges=edges, blocks=blocks)
+
+
+def generate_sbm_collection(section: CollectionSection) -> list[CollectionGraph]:
+    return [generate_sbm_graph(section, g) for g in range(section.graphs)]
+
+
+def split_graphs(graph_count: int, section: GraphSplitSection) -> GraphSplit:
+    total = section.train_graphs + section.validation_graphs + section.test_graphs
+    if total != graph_count:
+        raise ValueError(f"split sizes sum to {total}, collection has {graph_count} graphs")
+    order = np.random.default_rng(section.seed).permutation(graph_count)
+    a = section.train_graphs
+    b = a + section.validation_graphs
+    return GraphSplit(train=np.sort(order[:a]), validation=np.sort(order[a:b]), test=np.sort(order[b:]))
+
+
+def node_features(visible_edges: np.ndarray, node_count: int, mode: str) -> torch.Tensor:
+    """Node features from the edges the model sees (complete train graph or damaged graph)."""
+    if mode == "identity":
+        values = np.eye(node_count)
+    elif mode == "identity_degree":
+        values = identity_degree_features(visible_edges, node_count)
+    else:
+        raise ValueError(f"unknown feature mode {mode!r}")
+    return torch.as_tensor(values, dtype=torch.float32).contiguous()
+
+
+# --------------------------------------------------------------------------- saving / summary
+
+
+def save_collection(path: str | Path, graphs: list[CollectionGraph], split: GraphSplit) -> None:
+    counts = np.array([len(g.edges) for g in graphs], dtype=np.int64)
+    np.savez_compressed(
+        path,
+        node_counts=np.array([g.node_count for g in graphs], dtype=np.int64),
+        edge_offsets=np.concatenate([[0], np.cumsum(counts)]).astype(np.int64),
+        edges=np.concatenate([g.edges for g in graphs]).astype(np.int64),
+        blocks=np.concatenate([g.blocks for g in graphs]).astype(np.int64),
+        train=split.train, validation=split.validation, test=split.test,
+    )
+
+
+def load_collection(path: str | Path) -> tuple[list[CollectionGraph], GraphSplit]:
+    with np.load(path) as data:
+        node_counts = data["node_counts"]
+        offsets = data["edge_offsets"]
+        node_offsets = np.concatenate([[0], np.cumsum(node_counts)])
+        graphs = [
+            CollectionGraph(index=g, node_count=int(node_counts[g]),
+                            edges=data["edges"][offsets[g]:offsets[g + 1]].copy(),
+                            blocks=data["blocks"][node_offsets[g]:node_offsets[g + 1]].copy())
+            for g in range(len(node_counts))
+        ]
+        split = GraphSplit(train=data["train"].copy(), validation=data["validation"].copy(),
+                           test=data["test"].copy())
+    return graphs, split
+
+
+def collection_summary(graphs: list[CollectionGraph]) -> dict:
+    """Descriptive numbers of the collection (block labels used for analysis only)."""
+    edges = np.array([len(g.edges) for g in graphs])
+    within = np.array([np.mean(g.blocks[g.edges[:, 0]] == g.blocks[g.edges[:, 1]]) if len(g.edges) else np.nan
+                       for g in graphs])
+    isolated = np.array([g.node_count - len(np.unique(g.edges)) for g in graphs])
+    degree = np.array([2 * len(g.edges) / g.node_count for g in graphs])
+    return {
+        "graphs": len(graphs),
+        "edges_mean": float(edges.mean()), "edges_min": int(edges.min()), "edges_max": int(edges.max()),
+        "mean_degree": float(degree.mean()),
+        "within_block_share": float(np.nanmean(within)),
+        "isolated_nodes_mean": float(isolated.mean()), "graphs_with_isolated_nodes": int((isolated > 0).sum()),
+    }
