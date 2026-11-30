@@ -13,6 +13,8 @@ from hypstab.collection.data import (
     collection_summary,
     generate_sbm_collection,
     generate_sbm_graph,
+    graph_seed,
+    laplacian_eigenvectors,
     load_collection,
     node_features,
     save_collection,
@@ -111,3 +113,26 @@ def test_summary_matches_the_planned_density(small):
     # Claude's planning check (200 simulated graphs): ~299 edges, mean degree 6, ~2/3 inside blocks
     assert 240 < summary["edges_mean"] < 360
     assert 0.55 < summary["within_block_share"] < 0.75
+
+
+def test_laplacian_features_do_not_depend_on_node_numbers(small):
+    section, _, graphs, _ = small
+    plain = generate_sbm_graph(replace(section, shuffle_nodes=False), 5)
+    shuffled = graphs[5]
+    # recover the relabelling from the blocks is not possible; use the generator's permutation instead
+    rng = np.random.default_rng(graph_seed(section.seed, 5, stream=1))
+    permutation = rng.permutation(100)
+    a = node_features(plain.edges, 100, "laplacian_degree", pe_dim=8).numpy()
+    b = node_features(shuffled.edges, 100, "laplacian_degree", pe_dim=8).numpy()
+    # same rows, relabelled, up to the sign of each eigenvector (eigenvalues distinct here)
+    assert np.allclose(np.abs(a), np.abs(b[permutation]), atol=1e-6)
+    assert np.allclose(a[:, -1], b[permutation, -1])
+
+
+def test_laplacian_eigenvectors_basic():
+    edges = np.array([[0, 1], [1, 2], [2, 3]])          # path graph + isolated node 4
+    vectors = laplacian_eigenvectors(edges, 5, 2)
+    assert vectors.shape == (5, 2)
+    assert np.allclose(vectors.T @ vectors, np.eye(2), atol=1e-8)
+    with pytest.raises(ValueError):
+        laplacian_eigenvectors(edges, 5, 5)

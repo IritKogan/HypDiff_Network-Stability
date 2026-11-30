@@ -36,7 +36,8 @@ def test_config_loads_with_approved_values():
     assert (config.collection.p_in, config.collection.p_out) == (0.21, 0.025)
     assert config.collection.shuffle_nodes is True
     assert (config.split.train_graphs, config.split.validation_graphs, config.split.test_graphs) == (400, 50, 50)
-    assert config.features.mode == "identity_degree"
+    assert config.features.mode == "laplacian_degree"
+    assert (config.features.pe_dim, config.features.pe_augment) == (8, "sign")
     assert config.encoder.edge_drop_mode == "none"
     assert (config.encoder.dim, config.encoder.learning_rate, config.encoder.weight_decay) == (256, 0.001, 1e-5)
     assert (config.diffusion.timesteps, config.diffusion.radial_delta) == (1000, 0.4)
@@ -128,6 +129,9 @@ def test_edge_drop_not_allowed(raw):
         ("repair", "add_rule", "threshold", "repair.add_rule"),
         ("selection", "baselines", ["oracle"], "selection.baselines"),
         ("features", "mode", "original", "features.mode"),
+        ("features", "pe_augment", "flip", "features.pe_augment"),
+        ("features", "pe_dim", 0, "pe_dim"),
+        ("features", "pe_dim", 100, "pe_dim must be <"),
         ("collection", "p_in", 1.5, r"collection.p_in"),
         ("encoder_validation", "hidden_fraction", 0.0, "hidden_fraction"),
         ("perturbation", "damage_fractions", [0.3, 0.2], "strictly increasing"),

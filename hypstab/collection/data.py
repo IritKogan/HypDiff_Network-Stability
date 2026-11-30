@@ -13,7 +13,11 @@ Graph-level split: one permutation of the graph indices (split.seed) -> train / 
 
 Stage 2 - features: computed from the edges the model SEES (a complete train graph, or a damaged graph at
 repair time), never from removed edges: "identity" = I_n; "identity_degree" = upstream HypDiff graph-level
-recipe [I_n, (degree + 1) / n] (hypstab/data/features.identity_degree_features).
+recipe [I_n, (degree + 1) / n] (hypstab/data/features.identity_degree_features); "laplacian_degree" = [U_k,
+(degree + 1) / n] with U_k = eigenvectors 2 .. k+1 (ascending eigenvalues) of the normalised Laplacian
+L = I - D^-1/2 A D^-1/2 (isolated nodes: zero row / column of D^-1/2 A D^-1/2), the Laplacian positional
+encodings of Dwivedi et al. 2020. They do not depend on node numbers (a relabelled graph gets the same rows,
+relabelled; tested up to the arbitrary eigenvector signs).
 """
 
 from __future__ import annotations
@@ -91,12 +95,29 @@ def split_graphs(graph_count: int, section: GraphSplitSection) -> GraphSplit:
     return GraphSplit(train=np.sort(order[:a]), validation=np.sort(order[a:b]), test=np.sort(order[b:]))
 
 
-def node_features(visible_edges: np.ndarray, node_count: int, mode: str) -> torch.Tensor:
+def laplacian_eigenvectors(visible_edges: np.ndarray, node_count: int, k: int) -> np.ndarray:
+    """Eigenvectors 2 .. k+1 (ascending eigenvalues) of the normalised Laplacian of the visible edges, (n, k)."""
+    if not 1 <= k < node_count:
+        raise ValueError(f"pe_dim must be in [1, {node_count - 1}], got {k}")
+    edges = np.asarray(visible_edges, dtype=np.int64).reshape(-1, 2)
+    adjacency = np.zeros((node_count, node_count))
+    adjacency[edges[:, 0], edges[:, 1]] = adjacency[edges[:, 1], edges[:, 0]] = 1.0
+    degree = adjacency.sum(axis=1)
+    scale = np.where(degree > 0, 1.0 / np.sqrt(np.maximum(degree, 1e-12)), 0.0)
+    laplacian = np.eye(node_count) - scale[:, None] * adjacency * scale[None, :]
+    _, vectors = np.linalg.eigh(laplacian)
+    return vectors[:, 1:k + 1]
+
+
+def node_features(visible_edges: np.ndarray, node_count: int, mode: str, pe_dim: int = 0) -> torch.Tensor:
     """Node features from the edges the model sees (complete train graph or damaged graph)."""
     if mode == "identity":
         values = np.eye(node_count)
     elif mode == "identity_degree":
         values = identity_degree_features(visible_edges, node_count)
+    elif mode == "laplacian_degree":
+        degree_column = identity_degree_features(visible_edges, node_count)[:, -1:]
+        values = np.concatenate([laplacian_eigenvectors(visible_edges, node_count, pe_dim), degree_column], axis=1)
     else:
         raise ValueError(f"unknown feature mode {mode!r}")
     return torch.as_tensor(values, dtype=torch.float32).contiguous()

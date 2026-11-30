@@ -30,8 +30,17 @@ validation_graphs = 50
 test_graphs = 50
 
 [features]
-mode = "identity_degree"                 # [upstream] graph-level recipe [I_n, (degree + 1) / n]; degree from the graph
-                                         # the model sees (damaged graph at repair). OPEN: features independent of node ids.
+# Computed from the graph the model SEES (complete train graph; damaged graph at repair).
+# [students 2026-11-30] "laplacian_degree" = [U_k, (degree + 1) / n]: U_k = eigenvectors 2 .. k+1 of the normalised
+# Laplacian (Laplacian positional encodings, Dwivedi et al. 2020; no HypDiff source). Replaces "identity_degree"
+# ([upstream] [I_n, (degree + 1) / n]): with shuffled node order the identity columns are random ids and the encoder
+# did not generalise to new graphs (validation AUC 0.56 vs common neighbours 0.58, spectral 0.68, true blocks 0.75).
+mode = "laplacian_degree"
+pe_dim = 8                               # k [NO SOURCE]
+pe_augment = "sign"                      # TRAINING only: "sign" = random sign per graph and column [Dwivedi et al.
+                                         # 2020]; "rotation" = random orthogonal k x k matrix per graph [NO SOURCE];
+                                         # "none". CPU check 2026-11-30 (400 graphs, 100 epochs, validation AUC):
+                                         # sign 0.628 (still rising), rotation 0.610, identity_degree 0.559
 
 [encoder]
 # [round1] paper package, but NO edge drop (Decision 15); trained on the complete train graphs.

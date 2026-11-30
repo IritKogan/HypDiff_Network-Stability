@@ -34,7 +34,10 @@ from hypstab.config import (
     config_to_dict,
 )
 
-FEATURE_MODES = ("identity", "identity_degree")         # identity_degree: upstream graph-level [I_n, (deg + 1) / n]
+# identity_degree: upstream graph-level [I_n, (deg + 1) / n]; laplacian_degree (students 2026-11-30): [U_k, (deg + 1) / n]
+# with U_k = the k = pe_dim eigenvectors of the normalised Laplacian after the trivial one (Dwivedi et al. 2020)
+FEATURE_MODES = ("identity", "identity_degree", "laplacian_degree")
+PE_AUGMENTS = ("none", "sign", "rotation")              # training-only augmentation of the eigenvector columns
 ARCHITECTURES = ("attention", "mlp", "gcn")             # students 2026-11-30 evening
 ADD_RULES = ("top_m",)                                  # add exactly m = number of removed edges
 BASELINES = ("no_diffusion", "clamp_only", "guidance_only", "common_neighbours", "adamic_adar")
@@ -90,9 +93,14 @@ class GraphSplitSection:
 @dataclass(frozen=True)
 class FeaturesSection:
     mode: str
+    pe_dim: int
+    pe_augment: str
 
     def validate(self) -> None:
         _choice("features.mode", self.mode, FEATURE_MODES)
+        if self.pe_dim < 1:
+            raise ConfigError(f"features.pe_dim must be >= 1, got {self.pe_dim}")
+        _choice("features.pe_augment", self.pe_augment, PE_AUGMENTS)
 
 
 @dataclass(frozen=True)
@@ -232,6 +240,8 @@ class CollectionConfig:
         if self.selection.validation_graphs > self.split.validation_graphs:
             raise ConfigError("selection.validation_graphs must be <= split.validation_graphs")
         n = self.collection.nodes
+        if self.features.pe_dim >= n:
+            raise ConfigError(f"features.pe_dim must be < the number of nodes per graph ({n})")
         if max(self.community.k_candidates) >= n:
             raise ConfigError(f"community.k_candidates must be < the number of nodes per graph ({n})")
         if self.encoder.edge_drop_mode != "none":
