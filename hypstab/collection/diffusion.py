@@ -1,0 +1,242 @@
+"""Stages 4-5 (Decision 15): per-graph communities, latent coordinates and the GENERATIVE denoisers.
+
+Stage 4 - per graph (train graphs: complete graph; repair: damaged graph), with a frozen encoder:
+    h = encoder(graph)                                   (ball points, n x dim)
+    K-means on h with k communities (hypstab/models/kmeans.py), seed SeedSequence([community.seed, k, graph index])
+    v_i = logmap_{mu_i}(h_i)                             (tangent space at the node's community centre)
+    x0  = (v - mean(v)) / std(v)                         (ONE scalar mean / std per graph, as the HypDiff code)
+    signs_i = sgn(logmap0(mu_i))                         (direction of the folded angular noise, paper App. C.1)
+
+Stage 5 - forward process (paper Eq. 5-6, hypstab/diffusion/schedule.py):  x_t = a_t x0 + s_t * |e| * signs,
+e ~ N(0, I); ONE step t per graph (all its nodes at the same noise level, as at repair time; upstream draws t per
+node). Training: random t in [0, T), predict x0, MSE (paper Eq. 8). One epoch = one step over ALL train graphs
+together (upstream hyperdiff_graphset), Adam, denoiser.epochs steps.
+
+Three denoisers (students 2026-11-30 evening), input (G, n, dim) noisy coordinates + t / T, output x0:
+- "mlp": every node alone (upstream collection code; paper widths 64-128-256-128-256-128).
+- "gcn": the same widths as graph convolutions over the graph the model SEES (complete train graph in training,
+  damaged graph at repair): A_hat = D^-1/2 (A + I) D^-1/2 per graph.
+- "attention": transformer encoder layers over ALL nodes of a graph, no adjacency (inspired by GeoLDM; model width
+  = the last paper width 128 [NO SOURCE], heads / layers from the config).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+
+from hypstab.collection.config import CollectionConfig
+from hypstab.diffusion.denoiser import GraphConv
+from hypstab.diffusion.schedule import DiffusionSchedule
+from hypstab.geometry import get_geometry
+from hypstab.models.hgcn import normalized_adjacency
+from hypstab.models.kmeans import hyperbolic_kmeans
+
+ARCHITECTURE_CODES = {"mlp": 1, "gcn": 2, "attention": 3}
+T_STREAM = 1
+NOISE_STREAM = 2
+
+
+# --------------------------------------------------------------------------- stage 4: latents
+
+
+@dataclass
+class GraphLatent:
+    graph_index: int
+    x0: Tensor            # (n, dim) standardised tangent coordinates
+    mean: Tensor          # scalar
+    std: Tensor           # scalar
+    node_centers: Tensor  # (n, dim) community centre of every node (ball)
+    signs: Tensor         # (n, dim) sgn(logmap0(centre)) - folded noise direction
+    labels: Tensor        # (n,) community of every node
+    k: int
+
+
+def community_seed(base_seed: int, k: int, graph_index: int) -> int:
+    return int(np.random.SeedSequence([base_seed, k, graph_index]).generate_state(1, dtype=np.uint32)[0])
+
+
+@torch.no_grad()
+def graph_latent(embeddings: Tensor, graph_index: int, k: int, config: CollectionConfig) -> GraphLatent:
+    com, c = config.community, config.geometry.curvature
+    geo = get_geometry(config.geometry.manifold)
+    result = hyperbolic_kmeans(embeddings, k=k, c=c, seed=community_seed(com.seed, k, graph_index),
+                               max_iter=com.max_iter, frechet_steps=com.frechet_steps, frechet_tol=com.frechet_tol,
+                               manifold=config.geometry.manifold)
+    labels = result.labels.to(embeddings.device)
+    centers = result.centers.to(embeddings)
+    node_centers = centers[labels]
+    tangent = geo.logmap(node_centers, embeddings, c)
+    mean, std = tangent.mean(), tangent.std()
+    x0 = (tangent - mean) / std
+    if not torch.isfinite(x0).all():
+        raise ValueError(f"non-finite latent coordinates (graph {graph_index}, k = {k})")
+    signs = torch.sign(geo.logmap0(centers, c))[labels]
+    return GraphLatent(graph_index, x0, mean, std, node_centers, signs, labels, k)
+
+
+def latent_to_ball(x0: Tensor, latent: GraphLatent, config: CollectionConfig) -> Tensor:
+    geo = get_geometry(config.geometry.manifold)
+    return geo.expmap(latent.node_centers, x0 * latent.std + latent.mean, config.geometry.curvature)
+
+
+# --------------------------------------------------------------------------- denoisers
+
+
+class TimeEmbedding(nn.Module):
+    def __init__(self, width: int):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(1, width), nn.GELU(), nn.Linear(width, width))
+
+    def forward(self, t_normalized: Tensor) -> Tensor:   # (G,) -> (G, 1, width)
+        return self.net(t_normalized.reshape(-1, 1)).unsqueeze(1)
+
+
+class MLPDenoiser(nn.Module):
+    """Every node alone: x0_i = f(x_t,i, t)."""
+
+    def __init__(self, dim: int, widths: tuple[int, ...]):
+        super().__init__()
+        self.input = nn.Linear(dim, widths[0])
+        self.time = TimeEmbedding(widths[0])
+        self.layers = nn.ModuleList(nn.Linear(a, b) for a, b in zip(widths, widths[1:]))
+        self.output = nn.Linear(widths[-1], dim)
+
+    def forward(self, x_t: Tensor, t_normalized: Tensor, adjacency: Tensor | None = None) -> Tensor:
+        h = F.gelu(self.input(x_t) + self.time(t_normalized))
+        for layer in self.layers:
+            h = F.gelu(layer(h))
+        return self.output(h)
+
+
+class GCNDenoiser(nn.Module):
+    """The same widths as graph convolutions over the visible graph (block-diagonal sparse A_hat)."""
+
+    def __init__(self, dim: int, widths: tuple[int, ...]):
+        super().__init__()
+        self.input = nn.Linear(dim, widths[0])
+        self.time = TimeEmbedding(widths[0])
+        self.convs = nn.ModuleList(GraphConv(a, b) for a, b in zip(widths, widths[1:]))
+        self.output = nn.Linear(widths[-1], dim)
+
+    def forward(self, x_t: Tensor, t_normalized: Tensor, adjacency: Tensor | None = None) -> Tensor:
+        if adjacency is None:
+            raise ValueError("the gcn denoiser needs the visible graph's adjacency")
+        graphs, nodes, _ = x_t.shape
+        h = F.gelu(self.input(x_t) + self.time(t_normalized)).reshape(graphs * nodes, -1)
+        for conv in self.convs:
+            h = F.gelu(conv(h, adjacency))
+        return self.output(h.reshape(graphs, nodes, -1))
+
+
+class AttentionDenoiser(nn.Module):
+    """Transformer encoder over all nodes of each graph; no adjacency input."""
+
+    def __init__(self, dim: int, width: int, layers: int, heads: int):
+        super().__init__()
+        if width % heads:
+            raise ValueError(f"attention width {width} must be divisible by heads {heads}")
+        self.input = nn.Linear(dim, width)
+        self.time = TimeEmbedding(width)
+        layer = nn.TransformerEncoderLayer(width, heads, dim_feedforward=2 * width, dropout=0.0,
+                                           activation="gelu", batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
+        self.output = nn.Linear(width, dim)
+
+    def forward(self, x_t: Tensor, t_normalized: Tensor, adjacency: Tensor | None = None) -> Tensor:
+        return self.output(self.encoder(self.input(x_t) + self.time(t_normalized)))
+
+
+def build_denoiser(architecture: str, dim: int, config: CollectionConfig, attention_layers: int) -> nn.Module:
+    den = config.denoiser
+    if architecture == "mlp":
+        return MLPDenoiser(dim, den.widths)
+    if architecture == "gcn":
+        return GCNDenoiser(dim, den.widths)
+    if architecture == "attention":
+        return AttentionDenoiser(dim, den.widths[-1], attention_layers, den.attention_heads)
+    raise ValueError(f"unknown architecture {architecture!r}")
+
+
+def block_adjacency(edge_lists: list[np.ndarray], node_count: int, device: torch.device) -> Tensor:
+    """Block-diagonal D^-1/2 (A + I) D^-1/2 of several graphs with the same node count."""
+    edges = np.concatenate([np.asarray(e, dtype=np.int64).reshape(-1, 2) + i * node_count
+                            for i, e in enumerate(edge_lists)])
+    return normalized_adjacency(node_count * len(edge_lists), edges, device, "symmetric")
+
+
+# --------------------------------------------------------------------------- stage 5: training
+
+
+def schedule_of(config: CollectionConfig) -> DiffusionSchedule:
+    return DiffusionSchedule(config.diffusion.timesteps, config.diffusion.radial_delta, config.geometry.curvature)
+
+
+def coefficients(schedule: DiffusionSchedule, t: Tensor, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+    a, s = schedule.coefficients(t, dtype)          # (G, 1)
+    return a.reshape(-1, 1, 1), s.reshape(-1, 1, 1)
+
+
+def folded_noise(signs: Tensor, generator: torch.Generator | None, mode: str) -> Tensor:
+    e = torch.randn(signs.shape, dtype=signs.dtype, device=signs.device, generator=generator)
+    return (e.abs() if mode == "folded" else e) * signs
+
+
+@dataclass
+class DenoiserResult:
+    model: nn.Module
+    history: dict[str, Any]
+
+
+def train_generative_denoiser(latents: list[GraphLatent], edge_lists: list[np.ndarray], architecture: str,
+                              config: CollectionConfig, device: torch.device, attention_layers: int = 0,
+                              epochs: int | None = None, log_every: int = 0) -> DenoiserResult:
+    """Generative x0-prediction training on the COMPLETE train graphs (paper Eq. 8)."""
+    den = config.denoiser
+    k = latents[0].k
+    code = ARCHITECTURE_CODES[architecture]
+    torch.manual_seed(int(np.random.SeedSequence([den.seed, code, k, attention_layers]).generate_state(1)[0]))
+    t_rng = np.random.default_rng([den.seed, T_STREAM, code, k, attention_layers])
+    noise = torch.Generator(device=device).manual_seed(
+        int(np.random.SeedSequence([den.seed, NOISE_STREAM, code, k, attention_layers]).generate_state(1)[0]))
+
+    x0 = torch.stack([lat.x0 for lat in latents]).to(device)
+    signs = torch.stack([lat.signs for lat in latents]).to(device)
+    graphs, nodes, dim = x0.shape
+    adjacency = block_adjacency(edge_lists, nodes, device) if architecture == "gcn" else None
+    schedule = schedule_of(config)
+    model = build_denoiser(architecture, dim, config, attention_layers).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=den.learning_rate)
+
+    losses: list[float] = []
+    skipped: list[int] = []
+    for epoch in range(den.epochs if epochs is None else epochs):
+        model.train()
+        t = torch.as_tensor(t_rng.integers(0, schedule.timesteps, size=graphs), device=device)
+        a, s = coefficients(schedule, t, x0.dtype)
+        x_t = a * x0 + s * folded_noise(signs, noise, config.diffusion.angular_noise)
+        optimizer.zero_grad()
+        loss = F.mse_loss(model(x_t, t.to(x0.dtype) / schedule.timesteps, adjacency), x0)
+        bad = not torch.isfinite(loss)
+        if not bad:
+            loss.backward()
+            bad = any(p.grad is not None and not torch.isfinite(p.grad).all() for p in model.parameters())
+        if bad:
+            skipped.append(epoch)
+            losses.append(float("nan"))
+            if len(skipped) > den.nonfinite_max_skips:
+                raise RuntimeError(f"more than {den.nonfinite_max_skips} non-finite denoiser epochs")
+            continue
+        optimizer.step()
+        losses.append(float(loss.detach()))
+        if log_every and epoch % log_every == 0:
+            print(f"[denoiser {architecture} k={k}] epoch {epoch} loss {losses[-1]:.4f}", flush=True)
+    model.eval()
+    history = {"architecture": architecture, "k": k, "attention_layers": attention_layers, "train_loss": losses,
+               "skipped_epochs": skipped, "graphs": [lat.graph_index for lat in latents]}
+    return DenoiserResult(model=model, history=history)
