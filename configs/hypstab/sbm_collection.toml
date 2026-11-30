@@ -1,0 +1,115 @@
+# hypstab - SBM COLLECTION (Decision 15 + refinements 2026-11-30 evening). DRAFT for the students' approval.
+# Every key is required (no hidden defaults); unknown keys are rejected; the resolved file is saved with every run.
+# Source tags: [paper] Fu et al. 2024 (incl. appendix I), [upstream] RingBDStack/HypDiff 1620e3c,
+# [round1] Decision 14 round 1, [students] decided by the students, [NO SOURCE] = candidate list chosen on validation.
+
+[run]
+name = "sbm_collection"
+output_root = "artifacts/hypstab_runs"
+device = "auto"                          # "auto" | "cpu" | "cuda"
+seed = 20261130
+
+[geometry]
+manifold = "poincare"
+curvature = 1.0                          # [paper] c = 1 fixed (curvature -1)
+
+[collection]
+seed = 20261201
+graphs = 500                             # [paper] size of its graph collections (Community, BA-G)
+blocks = 5                               # [paper] node-level SBM
+nodes_per_block = 20                     # 100 nodes per graph [NO SOURCE: Claude's choice, stated]
+p_in = 0.21                              # [paper]
+p_out = 0.025                            # [paper]
+shuffle_nodes = true                     # PyG orders nodes by block; shuffled per graph so the order hides the block
+
+[split]
+# Split over GRAPHS; validation / test graphs are never seen in training.
+seed = 20261202
+train_graphs = 400                       # [students] 80 / 10 / 10
+validation_graphs = 50
+test_graphs = 50
+
+[features]
+mode = "identity_degree"                 # [upstream] graph-level recipe [I_n, (degree + 1) / n]; degree from the graph
+                                         # the model sees (damaged graph at repair). OPEN: features independent of node ids.
+
+[encoder]
+# [round1] paper package, but NO edge drop (Decision 15); trained on the complete train graphs.
+seed = 20261203
+dim = 256
+num_layers = 2
+activation = "relu"
+final_activation = "relu"
+dropout = 0.2
+bias = false
+max_epochs = 2000                        # as the single-graph configs [NO SOURCE for collections]
+patience = 200
+learning_rate = 0.001
+weight_decay = 1e-5
+negatives_per_positive = 1
+adjacency_norm = "row"
+grad_clip_norm = 10.0
+edge_drop_mode = "none"                  # Decision 15: NO edge drop (it trained the encoder for the diffusion's task)
+edge_drop_fraction = 0.0
+edge_drop_loss = "dropped"               # unused with edge_drop_mode = "none"
+
+[encoder_validation]
+# Early stopping needs hidden edges: in every VALIDATION graph this share of edges is hidden from the encoder
+# and scored against the same number of non-edges (AUC). Training graphs stay complete.
+hidden_fraction = 0.1                    # [NO SOURCE] (same share as the Cora validation edges, Decision 6)
+
+[decoder]
+fermi_dirac_r = 2.0                      # [paper / upstream]
+fermi_dirac_t = 1.0
+
+[community]
+# K-means PER GRAPH (train: complete graph; repair: damaged graph). k chosen on validation.
+k_candidates = [3, 5, 10, 20]            # [upstream] k = 3; 5 = true blocks; [paper appendix I] larger k helps;
+                                         # capped at 20 (k = 50 on 100 nodes = 2 nodes per community)
+max_iter = 40
+frechet_steps = 100
+frechet_tol = 1e-9
+seed = 20261204
+
+[diffusion]
+timesteps = 1000                         # [paper] T
+radial_delta = 0.4                       # [paper appendix I]; round 2: 0.4 vs 0.5 no difference
+angular_noise = "folded"                 # [paper appendix C.1]
+clip_x0_candidates = [false, true]       # [students 2026-11-30] compared on validation (sampling only, same trained
+                                         # network). [upstream] clips x0 to [-1, 1] at every reverse step, while the
+                                         # standardised coordinates have std 1 -> cuts ~1/3 of the values (acts like clamp)
+
+[denoiser]
+# Trained GENERATIVELY on the complete train graphs: random t in [0, T), MSE on x0 [paper Eq. 8 / upstream].
+# One epoch = one step over all train graphs together [upstream hyperdiff_graphset].
+seed = 20261205
+architectures = ["attention", "mlp", "gcn"]   # [students] compared on validation; the first = main version
+widths = [64, 128, 256, 128, 256, 128]   # [paper Settings] (mlp; also the per-node layers of the others)
+attention_layers = [2, 4]                # [NO SOURCE] candidates; inspired by GeoLDM
+attention_heads = 4                      # [NO SOURCE]
+epochs = 10000                           # [paper appendix I]
+learning_rate = 1e-4                     # [paper appendix I]
+nonfinite_max_skips = 50                 # Decision 4
+
+[repair]
+seed = 20261206
+reconstructions = 100                    # [students / advisor] K
+t_star_candidates = [100, 250, 500, 750, 999]    # [NO SOURCE] candidates; all reverse steps t* -> 0 (no striding);
+                                                 # steps are 0 .. T-1, so 999 = the last step (start of the chain)
+guidance_candidates = [0.0, 0.1, 1.0, 10.0]      # [NO SOURCE] strength of "keep known edges"; 0 = no guidance
+add_rule = "top_m"                       # [students] add exactly m = number of removed edges
+
+[perturbation]
+# Cumulative damage from ALL edges of a test graph (no pool: test graphs are never seen in training).
+seed = 20261207
+damage_fractions = [0.30]                # [students] first scope; 0.10 / 0.20 later (nested prefixes)
+attacks = ["random"]                     # [students] first scope; targeted_weighted later (own stream)
+series = 50                              # [students] final N after the run-time measurement
+
+[selection]
+# Validation comparison (3 denoisers + baselines; k, t*, guidance) - same damage condition as the test.
+validation_graphs = 10                   # [students]
+reconstructions = 10                     # [students]
+series = 1                               # [NO SOURCE] one damaged graph per validation graph
+damage_fraction = 0.30                   # [students]
+baselines = ["no_diffusion", "clamp_only", "guidance_only", "common_neighbours", "adamic_adar"]
