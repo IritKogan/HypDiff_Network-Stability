@@ -142,3 +142,32 @@ def test_denoiser_script_smoke_and_resume(tmp_path):
     assert len(history["train_loss"]) == 3 and history["epochs_override"] == 3
     again = subprocess.run(denoisers, check=True, capture_output=True, cwd=REPO_ROOT, text=True)
     assert again.stdout.count("skipped") == 4
+
+
+def test_gcn_keeps_each_node_through_the_layers():
+    """Residual fix (2026-12-01): every layer has a per-node path besides the neighbourhood average.
+
+    With all graph convolutions switched off (weights and biases 0) the old plain stack would output the same
+    vector for every node; the residual network still maps every node from its OWN input only.
+    """
+    torch.manual_seed(0)
+    model = GCNDenoiser(DIM, BASE.denoiser.widths).eval()
+    assert len(model.convs) == len(BASE.denoiser.widths) - 1
+    with torch.no_grad():
+        for conv in model.convs:
+            for parameter in conv.parameters():
+                parameter.zero_()
+    x, t = _inputs(graphs=1, nodes=10)
+    ring = np.array([[i, (i + 1) % 10] for i in range(10)])
+    adjacency = block_adjacency([ring], 10, CPU)
+    x = x.requires_grad_(True)
+    out = model(x, t[:1], adjacency)
+    grad, = torch.autograd.grad(out[0, 4].sum(), x)
+    influence = grad[0].abs().sum(dim=1)
+    assert influence[4] > 0 and float(influence.sum() - influence[4]) == 0.0
+    assert not torch.allclose(out[0, 0], out[0, 1])
+
+
+def test_kmeans_runs_on_cpu_and_results_return_to_the_input_device(latents):
+    _, lats = latents
+    assert lats[0].labels.device.type == "cpu" and lats[0].node_centers.dtype == torch.float32

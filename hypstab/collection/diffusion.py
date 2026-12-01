@@ -14,8 +14,8 @@ together (upstream hyperdiff_graphset), Adam, denoiser.epochs steps.
 
 Three denoisers (students 2026-11-30 evening), input (G, n, dim) noisy coordinates + t / T, output x0:
 - "mlp": every node alone (upstream collection code; paper widths 64-128-256-128-256-128).
-- "gcn": the same widths as graph convolutions over the graph the model SEES (complete train graph in training,
-  damaged graph at repair): A_hat = D^-1/2 (A + I) D^-1/2 per graph.
+- "gcn": the same widths as RESIDUAL graph convolutions over the graph the model SEES (complete train graph in
+  training, damaged graph at repair): A_hat = D^-1/2 (A + I) D^-1/2 per graph.
 - "attention": transformer encoder layers over ALL nodes of a graph, no adjacency (inspired by GeoLDM; model width
   = the last paper width 128 [NO SOURCE], heads / layers from the config).
 """
@@ -65,7 +65,9 @@ def community_seed(base_seed: int, k: int, graph_index: int) -> int:
 def graph_latent(embeddings: Tensor, graph_index: int, k: int, config: CollectionConfig) -> GraphLatent:
     com, c = config.community, config.geometry.curvature
     geo = get_geometry(config.geometry.manifold)
-    result = hyperbolic_kmeans(embeddings, k=k, c=c, seed=community_seed(com.seed, k, graph_index),
+    # K-means on the CPU: many small sequential steps (4 min on a GPU laptop vs 36 s on a CPU for 400 graphs,
+    # 2026-11-30); also avoids the non-reproducible GPU K-means seen in Decision 14 round 2.
+    result = hyperbolic_kmeans(embeddings.detach().cpu(), k=k, c=c, seed=community_seed(com.seed, k, graph_index),
                                max_iter=com.max_iter, frechet_steps=com.frechet_steps, frechet_tol=com.frechet_tol,
                                manifold=config.geometry.manifold)
     labels = result.labels.to(embeddings.device)
@@ -115,22 +117,32 @@ class MLPDenoiser(nn.Module):
 
 
 class GCNDenoiser(nn.Module):
-    """The same widths as graph convolutions over the visible graph (block-diagonal sparse A_hat)."""
+    """The same widths as RESIDUAL graph convolutions over the visible graph (block-diagonal sparse A_hat).
+
+    Every layer (width a -> b):  h <- skip(h) + gelu(conv(LayerNorm(h)))  with skip = identity when a == b, else a
+    linear map without bias. Same pre-norm residual form as hypstab/diffusion/denoiser.ResidualGCNDenoiser (Cora)
+    and as the attention denoiser's transformer layers. Fix of 2026-12-01: the first version stacked plain
+    convolutions (no skip), so after 5 averaging layers a node's own position was lost (training MSE 0.17-0.70 vs
+    0.04-0.10 for mlp / attention) - an unfair comparison caused by the architecture, not by seeing the edges.
+    """
 
     def __init__(self, dim: int, widths: tuple[int, ...]):
         super().__init__()
         self.input = nn.Linear(dim, widths[0])
         self.time = TimeEmbedding(widths[0])
-        self.convs = nn.ModuleList(GraphConv(a, b) for a, b in zip(widths, widths[1:]))
+        pairs = list(zip(widths, widths[1:]))
+        self.norms = nn.ModuleList(nn.LayerNorm(a) for a, _ in pairs)
+        self.convs = nn.ModuleList(GraphConv(a, b) for a, b in pairs)
+        self.skips = nn.ModuleList(nn.Identity() if a == b else nn.Linear(a, b, bias=False) for a, b in pairs)
         self.output = nn.Linear(widths[-1], dim)
 
     def forward(self, x_t: Tensor, t_normalized: Tensor, adjacency: Tensor | None = None) -> Tensor:
         if adjacency is None:
             raise ValueError("the gcn denoiser needs the visible graph's adjacency")
         graphs, nodes, _ = x_t.shape
-        h = F.gelu(self.input(x_t) + self.time(t_normalized)).reshape(graphs * nodes, -1)
-        for conv in self.convs:
-            h = F.gelu(conv(h, adjacency))
+        h = (self.input(x_t) + self.time(t_normalized)).reshape(graphs * nodes, -1)
+        for norm, conv, skip in zip(self.norms, self.convs, self.skips):
+            h = skip(h) + F.gelu(conv(norm(h), adjacency))
         return self.output(h.reshape(graphs, nodes, -1))
 
 

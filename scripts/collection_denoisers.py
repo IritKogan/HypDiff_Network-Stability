@@ -11,7 +11,8 @@ Usage (from the repository root):
         [--log-every 500]
 
 Saves in <run dir>/denoisers/: <architecture>_L<layers>_k<k>.pt + .json (loss per epoch, seconds, device).
-Resumable: a denoiser whose .json exists is skipped (run ONE at a time on the laptop).
+Resumable: a denoiser whose .json exists is skipped (run ONE at a time on the laptop); --force retrains and
+overwrites the selected ones (e.g. --architectures gcn --force after the 2026-12-01 gcn fix).
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ def main(argv: list[str] | None = None) -> list[dict]:
     parser.add_argument("--architectures", nargs="*", default=None)
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--log-every", type=int, default=500)
+    parser.add_argument("--force", action="store_true", help="retrain even if the denoiser exists")
     args = parser.parse_args(argv)
 
     run_dir = Path(args.run_dir)
@@ -78,7 +80,7 @@ def main(argv: list[str] | None = None) -> list[dict]:
         latents = None
         for architecture, layers in variants(config, architectures):
             name = f"{architecture}_L{layers}_k{k}"
-            if (out_dir / f"{name}.json").exists():
+            if (out_dir / f"{name}.json").exists() and not args.force:
                 print(f"[denoisers] {name}: done, skipped", flush=True)
                 continue
             if latents is None:
