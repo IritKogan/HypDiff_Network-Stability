@@ -321,3 +321,140 @@ def top_m_from_points(points: Tensor, visible: list[np.ndarray], removed: list[n
             raise RuntimeError("non-finite repair scores")
         out.append(top_m_keys(scores, cand, len(r), n))
     return out
+
+
+# --------------------------------------------------------------------------- pilot 2: per-pair frequencies
+
+
+@dataclass(frozen=True)
+class FrequencyPilotConfig:
+    """Pilot 2 (students, 2026-12-01 evening): start x step x guidance x network, per-pair frequencies saved."""
+    validation_graphs: int
+    reconstructions: int
+    architecture: str
+    attention_layers: int
+    k: int
+    clip_x0: bool
+    starts: tuple[str, ...]              # "damaged" (current method) | "centres" (community centres + noise)
+    t_values: tuple[int, ...]            # the same steps for every start (fair comparison)
+    guidance: tuple[float, ...]
+    diagnostic_complete_frame: bool      # also repair with the frame of the COMPLETE graph (analysis only)
+    diagnostic_t: int
+    diagnostic_guidance: tuple[float, ...]
+    frequency_bins: tuple[int, ...]      # left edges of the count bins (counts out of reconstructions)
+    damage_fraction: float
+    series: int
+
+    def validate(self, config: CollectionConfig) -> None:
+        if self.validation_graphs < 1 or self.reconstructions < 2 or self.series < 1:
+            raise PilotConfigError("validation_graphs >= 1, reconstructions >= 2, series >= 1 required")
+        if self.validation_graphs > config.split.validation_graphs:
+            raise PilotConfigError("validation_graphs exceeds the validation split")
+        if self.architecture not in ARCHITECTURES:
+            raise PilotConfigError(f"architecture must be one of {ARCHITECTURES}, got {self.architecture!r}")
+        if (self.architecture == "attention") != (self.attention_layers > 0):
+            raise PilotConfigError("attention_layers must be > 0 exactly for the attention denoiser")
+        if self.k not in config.community.k_candidates:
+            raise PilotConfigError(f"k must be a trained k {list(config.community.k_candidates)}")
+        if not self.starts or set(self.starts) - {"damaged", "centres"} or len(set(self.starts)) != len(self.starts):
+            raise PilotConfigError("starts must be distinct values of 'damaged' / 'centres'")
+        for name in ("guidance", "diagnostic_guidance"):
+            values = getattr(self, name)
+            if not values or any(not (np.isfinite(g) and g >= 0) for g in values):
+                raise PilotConfigError(f"{name} must be a non-empty list of finite values >= 0")
+        schedule = schedule_of(config)
+        for t in self.t_values + (self.diagnostic_t,):
+            if not 1 <= t < config.diffusion.timesteps:
+                raise PilotConfigError(f"steps must be in [1, {config.diffusion.timesteps - 1}], got {t}")
+            schedule.check_t_star(t)
+        if not self.t_values or len(set(self.t_values)) != len(self.t_values):
+            raise PilotConfigError("t_values must be distinct and non-empty")
+        bins = self.frequency_bins
+        if not bins or bins[0] != 0 or list(bins) != sorted(set(bins)) or bins[-1] > self.reconstructions:
+            raise PilotConfigError("frequency_bins must start at 0, increase, and be <= reconstructions")
+        if not 0 < self.damage_fraction < 1:
+            raise PilotConfigError("damage_fraction must be in (0, 1)")
+
+
+def _strict_table(path: str | Path, cls) -> tuple[dict, str]:
+    text = Path(path).read_text(encoding="utf-8")
+    raw = tomllib.loads(text)
+    if set(raw) != {"pilot"}:
+        raise PilotConfigError(f"expected exactly one table [pilot], got {sorted(raw)}")
+    names = {f.name for f in fields(cls)}
+    missing, unknown = names - set(raw["pilot"]), set(raw["pilot"]) - names
+    if missing or unknown:
+        raise PilotConfigError(f"missing keys {sorted(missing)}, unknown keys {sorted(unknown)}")
+    return raw["pilot"], text
+
+
+def load_frequency_pilot_config(path: str | Path, config: CollectionConfig) -> tuple[FrequencyPilotConfig, str]:
+    table, text = _strict_table(path, FrequencyPilotConfig)
+    lists = {"starts": str, "t_values": int, "guidance": float, "diagnostic_guidance": float,
+             "frequency_bins": int}
+    values: dict[str, Any] = {}
+    for f in fields(FrequencyPilotConfig):
+        value = table[f.name]
+        if f.name in lists:
+            if not isinstance(value, list) or any(isinstance(v, bool) for v in value):
+                raise PilotConfigError(f"{f.name} must be a list")
+            kind = lists[f.name]
+            if kind is int and any(not isinstance(v, int) for v in value):
+                raise PilotConfigError(f"{f.name} must be a list of integers")
+            if kind is str and any(not isinstance(v, str) for v in value):
+                raise PilotConfigError(f"{f.name} must be a list of strings")
+            value = tuple(kind(v) for v in value)
+        elif f.name in ("clip_x0", "diagnostic_complete_frame"):
+            if not isinstance(value, bool):
+                raise PilotConfigError(f"{f.name} must be true / false")
+        elif f.name == "architecture":
+            if not isinstance(value, str):
+                raise PilotConfigError("architecture must be a string")
+        elif f.name == "damage_fraction":
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise PilotConfigError("damage_fraction must be a number")
+            value = float(value)
+        elif not isinstance(value, int) or isinstance(value, bool):
+            raise PilotConfigError(f"{f.name} must be an integer")
+        values[f.name] = value
+    pilot = FrequencyPilotConfig(**values)
+    pilot.validate(config)
+    return pilot, text
+
+
+def pair_counts(added: np.ndarray, candidate_keys: np.ndarray) -> np.ndarray:
+    """For every candidate pair (sorted keys): in how many of the K repairs it was added."""
+    position = np.searchsorted(candidate_keys, added.ravel())
+    if not np.array_equal(candidate_keys[position], added.ravel()):
+        raise ValueError("an added pair is not a candidate pair")
+    return np.bincount(position, minlength=len(candidate_keys)).astype(np.int64)
+
+
+def frequency_measures(graphs: list[CollectionGraph], visible: list[np.ndarray], removed: list[np.ndarray],
+                       counts: list[np.ndarray], bins: tuple[int, ...]) -> dict:
+    """Does a pair that is added in MANY repairs tend to be an original (removed) edge?
+
+    Over the candidate pairs of each damaged graph (all non-visible pairs = removed edges + true non-edges):
+    - frequency_auc: P(count of a removed edge > count of a non-edge) (+ half the ties), per graph, then the mean;
+    - per count bin (left edges ``bins``): number of pairs and the share of removed edges among them, pooled;
+    - reference_block_auc: the same AUC for the score "same TRUE block" (analysis only; what a method that knows
+      only the blocks can reach).
+    """
+    n = graphs[0].node_count
+    aucs, block_aucs = [], []
+    edges = list(bins) + [np.inf]
+    in_bin = np.zeros(len(bins), dtype=np.int64)
+    removed_in_bin = np.zeros(len(bins), dtype=np.int64)
+    for g, v, r, c in zip(graphs, visible, removed, counts):
+        cand = candidate_pairs(v, n)
+        is_removed = np.isin(cand[:, 0] * n + cand[:, 1], pair_keys(r, n))
+        aucs.append(roc_auc(c[is_removed], c[~is_removed]))
+        same = (g.blocks[cand[:, 0]] == g.blocks[cand[:, 1]]).astype(float)
+        block_aucs.append(roc_auc(same[is_removed], same[~is_removed]))
+        which = np.searchsorted(edges, c, side="right") - 1
+        in_bin += np.bincount(which, minlength=len(bins))
+        removed_in_bin += np.bincount(which[is_removed], minlength=len(bins))
+    labels = [f"{lo}-{int(hi) - 1}" if np.isfinite(hi) else f"{lo}+" for lo, hi in zip(edges, edges[1:])]
+    return dict(frequency_auc=float(np.mean(aucs)), reference_block_auc=float(np.mean(block_aucs)),
+                frequency_bins={lab: dict(pairs=int(p), share_original=(float(o) / p if p else None))
+                                for lab, p, o in zip(labels, in_bin, removed_in_bin)})

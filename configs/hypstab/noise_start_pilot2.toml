@@ -1,0 +1,22 @@
+# Pilot 2 (students, 2026-12-01 evening; scripts/collection_noise_start_pilot2.py). VALIDATION graphs only.
+# Same 10 graphs and damaged graphs as stage A / pilot 1. Every key is required; unknown keys are rejected; this file
+# is copied into the output folder. The current method, pilot 1 and their results are not changed.
+# Grid: start x step x guidance x (with / without network); per-pair frequencies over the K repairs are saved.
+
+[pilot]
+validation_graphs = 10           # = stage A / pilot 1
+reconstructions = 100            # [students] K
+architecture = "attention"       # stage A best denoiser
+attention_layers = 2
+k = 5                            # pilot 1: k 5 better than k 3 for the centres start (k 3 cannot hold 5 blocks)
+clip_x0 = true                   # as pilot 1 / the stage A best setting
+starts = ["damaged", "centres"]  # damaged = current method (damaged embedding + noise); centres = community centres + noise
+t_values = [100, 999]            # the SAME steps for both starts (pilot 1 compared 100 vs 999 = two changes at once)
+guidance = [0.0, 0.01, 0.1, 0.3, 1.0]   # [NO SOURCE] 0 / 0.01 from the existing list; 0.1, 0.3, 1 = stronger
+diagnostic_complete_frame = true # ANALYSIS ONLY: repair with communities / features of the COMPLETE graph (tests the
+                                 # hypothesis "the damaged graph's communities cause the wrong edges"; leaks by design)
+diagnostic_t = 999
+diagnostic_guidance = [0.0]
+frequency_bins = [0, 1, 10, 50, 90]   # counts out of 100: 0 | 1-9 | 10-49 | 50-89 | 90-100 [NO SOURCE]
+damage_fraction = 0.30           # = stage A
+series = 1                       # = stage A: the same damaged graphs

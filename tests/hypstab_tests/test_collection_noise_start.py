@@ -212,3 +212,100 @@ def test_pilot_script_smoke_and_resume(tmp_path, world):
     pilot_file.write_text(pilot_file.read_text(encoding="utf-8").replace("series = 1", "series = 2"), encoding="utf-8")
     with pytest.raises(SystemExit):
         script.main(["--run-dir", str(run_dir), "--pilot-config", str(pilot_file)])
+
+
+# ---------------------------------------------------------------- pilot 2
+
+from hypstab.collection.noise_start import frequency_measures, load_frequency_pilot_config, pair_counts  # noqa: E402
+from hypstab.collection.repair import candidate_pairs  # noqa: E402
+
+PILOT2_FILE = REPO_ROOT / "configs" / "hypstab" / "noise_start_pilot2.toml"
+
+
+def test_pilot2_config_loads_and_is_strict(tmp_path):
+    pilot, text = load_frequency_pilot_config(PILOT2_FILE, BASE)
+    assert pilot.k == 5 and pilot.t_values == (100, 999) and pilot.starts == ("damaged", "centres")
+    assert pilot.guidance == (0.0, 0.01, 0.1, 0.3, 1.0) and pilot.frequency_bins == (0, 1, 10, 50, 90)
+    bad = tmp_path / "bad.toml"
+    for old, new, match in (("series = 1", "series = 1\nextra = 1", "unknown"),
+                            ('starts = ["damaged", "centres"]', 'starts = ["noise"]', "starts"),
+                            ("frequency_bins = [0, 1, 10, 50, 90]", "frequency_bins = [1, 10]", "frequency_bins"),
+                            ("k = 5", "k = 7", "k must")):
+        bad.write_text(text.replace(old, new), encoding="utf-8")
+        with pytest.raises(PilotConfigError, match=match):
+            load_frequency_pilot_config(bad, BASE)
+
+
+def test_pair_counts_by_hand():
+    keys = np.array([3, 7, 9, 12])
+    added = np.array([[7, 9], [9, 12], [9, 3]])
+    assert pair_counts(added, keys).tolist() == [1, 1, 3, 1]
+    with pytest.raises(ValueError):
+        pair_counts(np.array([[8]]), keys)
+
+
+def test_frequency_measures_by_hand(world):
+    graphs, _, _, visible, removed = world
+    g, v, r = graphs[0], visible[0], removed[0]
+    n = g.node_count
+    cand = candidate_pairs(v, n)
+    is_removed = np.isin(cand[:, 0] * n + cand[:, 1], pair_keys(r, n))
+    perfect = np.where(is_removed, 95, 0)                        # removed edges always added, others never
+    m = frequency_measures([g], [v], [r], [perfect], (0, 1, 10, 50, 90))
+    assert m["frequency_auc"] == 1.0
+    assert m["frequency_bins"]["90+"] == dict(pairs=int(is_removed.sum()), share_original=1.0)
+    assert m["frequency_bins"]["0-0"]["share_original"] == 0.0 and m["frequency_bins"]["1-9"]["pairs"] == 0
+    assert m["frequency_bins"]["1-9"]["share_original"] is None
+    flat = frequency_measures([g], [v], [r], [np.zeros(len(cand), dtype=np.int64)], (0, 1, 10, 50, 90))
+    assert flat["frequency_auc"] == 0.5
+    assert 0.5 < m["reference_block_auc"] < 1.0                   # blocks separate removed edges only partly
+
+
+def test_pilot2_script_smoke_and_resume(tmp_path, world):
+    import importlib.util
+
+    from hypstab.collection.config import collection_config_to_toml
+    from hypstab.collection.data import save_collection, split_graphs
+
+    config = replace(CONFIG, run=replace(CONFIG.run, device="cpu"),
+                     collection=replace(CONFIG.collection, graphs=6),
+                     split=replace(CONFIG.split, train_graphs=2, validation_graphs=3, test_graphs=1),
+                     selection=replace(CONFIG.selection, validation_graphs=2),
+                     denoiser=replace(CONFIG.denoiser, attention_layers=(1,)))
+    run_dir = tmp_path / "run"
+    (run_dir / "denoisers").mkdir(parents=True)
+    (run_dir / "config.toml").write_text(collection_config_to_toml(config), encoding="utf-8")
+    graphs = generate_sbm_collection(config.collection)
+    save_collection(run_dir / "collection.npz", graphs, split_graphs(len(graphs), config.split))
+    _, encoder, denoiser, _, _ = world
+    torch.save(encoder.state_dict(), run_dir / "encoder.pt")
+    torch.save(denoiser.state_dict(), run_dir / "denoisers" / "attention_L1_k5.pt")
+    pilot_file = tmp_path / "pilot2.toml"
+    pilot_file.write_text(PILOT2_FILE.read_text(encoding="utf-8")
+                          .replace("validation_graphs = 10", "validation_graphs = 2")
+                          .replace("reconstructions = 100", "reconstructions = 3")
+                          .replace("attention_layers = 2", "attention_layers = 1")
+                          .replace("t_values = [100, 999]", "t_values = [5, 20]")
+                          .replace("guidance = [0.0, 0.01, 0.1, 0.3, 1.0]", "guidance = [0.0, 0.3]")
+                          .replace("diagnostic_t = 999", "diagnostic_t = 20")
+                          .replace("frequency_bins = [0, 1, 10, 50, 90]", "frequency_bins = [0, 1, 2]"),
+                          encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("pilot2", REPO_ROOT / "scripts" / "collection_noise_start_pilot2.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    rows = script.main(["--run-dir", str(run_dir), "--pilot-config", str(pilot_file)])
+    names = [r["row"] for r in rows]
+    assert len(names) == 1 + 4 + 2 * 2 * 2 * 2 + 2
+    assert "s0_centres_t20_g0.3_network" in names and "s0_damaged_t5_g0_no_network" in names
+    assert "s0_DIAGNOSTIC_complete_frame_centres_t20_g0_network" in names
+    out = run_dir / "noise_start_pilot2"
+    with np.load(out / "counts" / "s0_centres_t20_g0_network.npz") as data:
+        assert data["counts"].max() <= 3 and len(data["offsets"]) == 3
+        assert data["counts"].sum() == 3 * sum(r["removed_per_graph"] for r in rows[:1]) * 2
+    # without network, damaged start, guidance 0 = stage A's guidance_only rule; the same noise for both starts
+    by = {r["row"]: r for r in rows}
+    assert by["s0_no_diffusion"]["diversity_mean_jaccard"] == 1.0
+    assert (out / "provenance_s0_damaged.json").exists() and (out / "provenance_s0_complete.json").exists()
+    assert (out / "summary.csv").exists()
+    again = script.main(["--run-dir", str(run_dir), "--pilot-config", str(pilot_file)])
+    assert [r["row"] for r in again] == names
