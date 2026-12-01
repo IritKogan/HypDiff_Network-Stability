@@ -1,0 +1,18 @@
+# Pilot 2026-12-01 (students): start the reverse chain from NOISE ONLY (scripts/collection_noise_start_pilot.py).
+# Used together with a finished collection run dir (its config.toml, collection.npz, encoder.pt, denoisers/).
+# Every key is required; unknown keys are rejected; this file is copied into the pilot's output folder.
+# VALIDATION graphs only. Nothing of the current method is changed; it is run next to the pilot on the same damage.
+
+[pilot]
+validation_graphs = 10          # = selection.validation_graphs of stage A (same graphs)
+real_reference_graphs = 10      # validation graphs 10-19: "real vs real" MMD floor (never repaired) [NO SOURCE]
+reconstructions = 100           # [students] K = 100 (stage A used 10)
+t_start = 999                   # last step of T = 1000 (steps 0 .. 999)
+architecture = "attention"      # stage A best denoiser: attention L2 (return 0.061 at k 3, t* 100, clip on)
+attention_layers = 2
+k_values = [3, 5]               # 3 = stage A best; 5 = the next trained candidate [NO SOURCE for choosing two]
+clip_x0 = true                  # as the stage A best setting; the same for with / without network
+guidance = [0.0, 0.01]          # part B only: 0 = no guidance; 0.01 from the existing candidate list [NO SOURCE]
+current_t_star = 100            # current method (start from the damaged embedding) = stage A best t*
+damage_fraction = 0.30          # = selection.damage_fraction
+series = 1                      # = selection.series: the SAME damaged graphs as stage A
