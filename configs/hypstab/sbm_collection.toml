@@ -107,7 +107,10 @@ seed = 20261206
 reconstructions = 100                    # [students / advisor] K
 t_star_candidates = [100, 250, 500, 750, 999]    # [NO SOURCE] candidates; all reverse steps t* -> 0 (no striding);
                                                  # steps are 0 .. T-1, so 999 = the last step (start of the chain)
-guidance_candidates = [0.0, 0.1, 1.0, 10.0]      # [NO SOURCE] strength of "keep known edges"; 0 = no guidance
+guidance_candidates = [0.0, 0.001, 0.01, 0.1]   # [NO SOURCE] "keep known edges": typical move of one coordinate
+                                                 # per reverse step (normalised gradient; coordinates have std 1);
+                                                 # 0 = no guidance. (First list 0.1 / 1 / 10 was on an unnormalised
+                                                 # gradient and had no effect - fixed 2026-12-01.)
 add_rule = "top_m"                       # [students] add exactly m = number of removed edges
 
 [perturbation]
