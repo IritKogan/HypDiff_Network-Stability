@@ -33,9 +33,23 @@ import zipfile
 import networkx as nx
 import numpy as np
 
-from hypstab.collection.config import GraphSplitSection
+from hypstab.collection.config import (
+    EncoderValidationSection,
+    FeaturesSection,
+    GraphSplitSection,
+    _unique_nonempty,
+)
 from hypstab.collection.data import GraphSplit, split_graphs
-from hypstab.config import ConfigError, RunSection, _build, _toml_value, config_to_dict
+from hypstab.config import (
+    ConfigError,
+    DecoderSection,
+    EncoderSection,
+    GeometrySection,
+    RunSection,
+    _build,
+    _toml_value,
+    config_to_dict,
+)
 
 
 # --------------------------------------------------------------------------- config
@@ -48,6 +62,7 @@ class ProteinsDataSection:
     archive_member: str
     cache_dir: str
     max_nodes_exclusive: int
+    exclude_complete_graphs: bool
     expected_total_graphs: int
     expected_kept_graphs: int
 
@@ -65,10 +80,33 @@ class ProteinsDataSection:
 
 
 @dataclass(frozen=True)
+class EncoderSweepSection:
+    """Decision 16 item 2: encoder-only comparison of node features on the VALIDATION graphs."""
+    feature_modes: tuple[str, ...]
+    pe_dims: tuple[int, ...]
+    replicates: int              # seeds per variant: replicate 0 = encoder.seed, r >= 1 derived (replicate_seed)
+
+    def validate(self) -> None:
+        _unique_nonempty("encoder_sweep.feature_modes", self.feature_modes)
+        _unique_nonempty("encoder_sweep.pe_dims", self.pe_dims)
+        for mode in self.feature_modes:
+            if mode not in ("laplacian_degree", "laplacian_degree_tags"):
+                raise ConfigError(f"encoder_sweep.feature_modes: {mode!r} is not a Laplacian mode")
+        if any(d < 1 for d in self.pe_dims) or self.replicates < 1:
+            raise ConfigError("encoder_sweep.pe_dims must be >= 1 and replicates >= 1")
+
+
+@dataclass(frozen=True)
 class ProteinsConfig:
     run: RunSection
+    geometry: GeometrySection
     data: ProteinsDataSection
     split: GraphSplitSection
+    features: FeaturesSection
+    encoder: EncoderSection
+    encoder_validation: EncoderValidationSection
+    decoder: DecoderSection
+    encoder_sweep: EncoderSweepSection
 
     def validate(self) -> None:
         for f in fields(self):
@@ -77,6 +115,10 @@ class ProteinsConfig:
         if total != self.data.expected_kept_graphs:
             raise ConfigError(f"split graph counts sum to {total}, data.expected_kept_graphs = "
                               f"{self.data.expected_kept_graphs}")
+        if self.encoder.edge_drop_mode != "none":
+            raise ConfigError("encoder.edge_drop_mode must be 'none' (Decision 15 / 16 item 8)")
+        if "laplacian_degree_tags" in self.encoder_sweep.feature_modes and self.features.tag_count < 1:
+            raise ConfigError("encoder_sweep uses node tags: features.tag_count must be >= 1")
 
 
 def proteins_config_from_dict(raw: dict[str, Any]) -> ProteinsConfig:
@@ -200,13 +242,55 @@ def filter_by_size(graphs: list[ProteinGraph], max_nodes_exclusive: int) -> tupl
     return kept, excluded
 
 
-def prepare_proteins(config: ProteinsConfig, repo_root: Path) -> tuple[list[ProteinGraph], list[int], GraphSplit]:
-    """Load, filter and split. The split indexes positions in the KEPT list (0 .. kept - 1)."""
+def is_complete(graph: ProteinGraph) -> bool:
+    """Every pair is an edge: no non-edge exists, so a removed edge is the ONLY empty pair and every repair returns
+    it (p_e = 1 whatever the model does) - nothing to measure (Decision 16 item 1, students 2026-12-02)."""
+    n = graph.node_count
+    return len(graph.edges) == n * (n - 1) // 2
+
+
+@dataclass(frozen=True)
+class FilterResult:
+    kept: list[ProteinGraph]
+    excluded_by_size: list[int]        # source indices
+    excluded_complete: list[int]       # source indices
+
+    @property
+    def excluded(self) -> list[int]:
+        return sorted(self.excluded_by_size + self.excluded_complete)
+
+
+def filter_graphs(graphs: list[ProteinGraph], section: ProteinsDataSection) -> FilterResult:
+    """Size filter (upstream), then (optionally) drop complete graphs. Both lists are recorded."""
+    by_size_kept, by_size = filter_by_size(graphs, section.max_nodes_exclusive)
+    if section.exclude_complete_graphs:
+        kept = [g for g in by_size_kept if not is_complete(g)]
+        complete = [g.index for g in by_size_kept if is_complete(g)]
+    else:
+        kept, complete = by_size_kept, []
+    return FilterResult(kept, by_size, complete)
+
+
+def random_repair_reference(node_count: int, visible_edge_count: int, removed_count: int) -> float:
+    """Expected share of removed edges a RANDOM repair returns (Decision 16, students 2026-12-02): the repair adds m
+    = removed_count of the C = n (n - 1) / 2 - visible candidate pairs (removed edges + true non-edges), chosen
+    uniformly -> each removed edge comes back with probability m / C. The chance level of p_e in that damaged graph;
+    small dense graphs have a high chance level, so p_e is always reported next to it."""
+    candidates = node_count * (node_count - 1) // 2 - visible_edge_count
+    if removed_count < 0 or candidates < removed_count or candidates <= 0:
+        raise ValueError("need 0 <= removed <= candidate pairs and at least one candidate pair")
+    return removed_count / candidates
+
+
+def prepare_proteins(config: ProteinsConfig, repo_root: Path
+                     ) -> tuple[list[ProteinGraph], FilterResult, GraphSplit, list[ProteinGraph]]:
+    """Load, filter and split -> (kept, filter result, split, all graphs). The split indexes positions in the KEPT
+    list (0 .. kept - 1)."""
     graphs = load_proteins(config.data, repo_root)
-    kept, excluded = filter_by_size(graphs, config.data.max_nodes_exclusive)
-    if len(kept) != config.data.expected_kept_graphs:
-        raise DatasetError(f"{len(kept)} graphs kept, expected {config.data.expected_kept_graphs}")
-    return kept, excluded, split_graphs(len(kept), config.split)
+    result = filter_graphs(graphs, config.data)
+    if len(result.kept) != config.data.expected_kept_graphs:
+        raise DatasetError(f"{len(result.kept)} graphs kept, expected {config.data.expected_kept_graphs}")
+    return result.kept, result, split_graphs(len(result.kept), config.split), graphs
 
 
 # --------------------------------------------------------------------------- summary / saving
@@ -228,10 +312,11 @@ def _stats(values: np.ndarray) -> dict:
 
 
 def proteins_summary(all_graphs: list[ProteinGraph], kept: list[ProteinGraph], split: GraphSplit,
-                     damage_fraction: float = 0.3) -> dict:
+                     damage_fraction: float = 0.3, excluded_complete: list[int] | None = None) -> dict:
     """Descriptive numbers for the book and for the planning checks (filter bias, small graphs)."""
+    complete_index = set(excluded_complete or [])
     kept_index = {g.index for g in kept}
-    removed = [g for g in all_graphs if g.index not in kept_index]
+    removed = [g for g in all_graphs if g.index not in kept_index and g.index not in complete_index]
     structure = np.array([graph_structure(g) for g in kept])
     edges = np.array([len(g.edges) for g in kept])
     tags = np.concatenate([g.node_tags for g in kept])
@@ -252,6 +337,9 @@ def proteins_summary(all_graphs: list[ProteinGraph], kept: list[ProteinGraph], s
                        "graph_labels": labels(all_graphs)},
         "excluded_by_size": {"graphs": len(removed), "graph_labels": labels(removed) if removed else {},
                              "nodes": _stats([g.node_count for g in removed]) if removed else {}},
+        "excluded_complete": {"graphs": len(complete_index), "source_indices": sorted(complete_index),
+                              "graph_labels": labels([g for g in all_graphs if g.index in complete_index])
+                              if complete_index else {}},
         "kept": {"graphs": len(kept), "nodes": _stats([g.node_count for g in kept]),
                  "undirected_edges": _stats(edges), "graph_labels": labels(kept),
                  "node_tags": {str(int(v)): int(c) for v, c in zip(tag_values, tag_counts)},
@@ -264,7 +352,8 @@ def proteins_summary(all_graphs: list[ProteinGraph], kept: list[ProteinGraph], s
     }
 
 
-def save_proteins(path: str | Path, kept: list[ProteinGraph], excluded: list[int], split: GraphSplit) -> None:
+def save_proteins(path: str | Path, kept: list[ProteinGraph], excluded: list[int], split: GraphSplit,
+                  excluded_complete: list[int] | None = None) -> None:
     counts = np.array([len(g.edges) for g in kept], dtype=np.int64)
     np.savez_compressed(
         path,
@@ -275,6 +364,7 @@ def save_proteins(path: str | Path, kept: list[ProteinGraph], excluded: list[int
         node_tags=np.concatenate([g.node_tags for g in kept]).astype(np.int64),
         graph_labels=np.array([g.graph_label for g in kept], dtype=np.int64),
         excluded_source_index=np.array(excluded, dtype=np.int64),
+        excluded_complete_source_index=np.array(excluded_complete or [], dtype=np.int64),
         train=split.train, validation=split.validation, test=split.test,
     )
 
@@ -295,3 +385,56 @@ def load_saved_proteins(path: str | Path) -> tuple[list[ProteinGraph], list[int]
         split = GraphSplit(train=data["train"].copy(), validation=data["validation"].copy(),
                            test=data["test"].copy())
     return kept, excluded, split
+
+
+# --------------------------------------------------------------------------- encoder sweep helpers (module 3)
+
+
+def replicate_seed(base_seed: int, replicate: int) -> int:
+    """Replicate 0 = the config seed; r >= 1 = SeedSequence([base_seed, 50, r])."""
+    if replicate == 0:
+        return int(base_seed)
+    return int(np.random.SeedSequence([base_seed, 50, replicate]).generate_state(1, dtype=np.uint32)[0] % 2**31)
+
+
+def variant_config(config: ProteinsConfig, mode: str, pe_dim: int, replicate: int) -> ProteinsConfig:
+    """The config of one sweep variant (features + encoder seed); everything else unchanged."""
+    from dataclasses import replace
+
+    return replace(config, features=replace(config.features, mode=mode, pe_dim=pe_dim),
+                   encoder=replace(config.encoder, seed=replicate_seed(config.encoder.seed, replicate)))
+
+
+def variant_name(mode: str, pe_dim: int, replicate: int) -> str:
+    short = {"laplacian_degree": "lap", "laplacian_degree_tags": "lap_tags"}[mode]
+    return f"{short}_pe{pe_dim}_r{replicate}"
+
+
+def proteins_reference_aucs(validation_graphs: list[ProteinGraph], hidden_fraction: float, encoder_seed: int,
+                            spectral_dim: int = 4) -> dict:
+    """AUCs of simple scores on the SAME validation task as the encoder (hidden edges vs non-edges), pooled:
+    common neighbours, Adamic-Adar, spectral (cosine of eigenvectors 2 .. spectral_dim + 1, zero-padded for small
+    graphs; no learning). References for the encoder, never model inputs. (No "true blocks" ceiling: PROTEINS has
+    no known answer.)"""
+    from hypstab.collection.data import padded_laplacian_eigenvectors
+    from hypstab.collection.encoder import validation_task
+    from hypstab.metrics import roc_auc
+
+    names = ("common_neighbours", "adamic_adar", "spectral")
+    scores: dict[str, tuple[list, list]] = {name: ([], []) for name in names}
+    for graph in validation_graphs:
+        visible, hidden, negatives = validation_task(graph, hidden_fraction, encoder_seed)
+        n = graph.node_count
+        adjacency = np.zeros((n, n))
+        adjacency[visible[:, 0], visible[:, 1]] = adjacency[visible[:, 1], visible[:, 0]] = 1.0
+        degree = adjacency.sum(axis=1)
+        weight = np.where(degree > 1, 1.0 / np.log(np.maximum(degree, 2.0)), 0.0)
+        matrices = {"common_neighbours": adjacency @ adjacency,
+                    "adamic_adar": adjacency @ (weight[:, None] * adjacency)}
+        spectral = padded_laplacian_eigenvectors(visible, n, spectral_dim)
+        spectral = spectral / (np.linalg.norm(spectral, axis=1, keepdims=True) + 1e-12)
+        matrices["spectral"] = spectral @ spectral.T
+        for name in names:
+            scores[name][0].append(matrices[name][hidden[:, 0], hidden[:, 1]])
+            scores[name][1].append(matrices[name][negatives[:, 0], negatives[:, 1]])
+    return {name: roc_auc(np.concatenate(pos), np.concatenate(neg)) for name, (pos, neg) in scores.items()}

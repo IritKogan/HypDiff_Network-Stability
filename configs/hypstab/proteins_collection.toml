@@ -1,14 +1,18 @@
-# hypstab - PROTEINS COLLECTION (Decision 16). Module 1 = data + size filter + graph-level split only;
-# later modules add their sections (features, encoder, community, diffusion, denoiser, repair, selection).
+# hypstab - PROTEINS COLLECTION (Decision 16). Module 1 = data + size filter + graph-level split; module 3 = node
+# features + encoder (+ the encoder-only sweep); later modules add community, diffusion, denoiser, repair, selection.
 # Every key is required (no hidden defaults); unknown keys are rejected; the resolved file is saved with every run.
 # Source tags: [paper] Fu et al. 2024 (incl. appendices), [upstream] RingBDStack/HypDiff 1620e3c,
 # [students] decided by the students, [NO SOURCE] = no source, stated.
 
 [run]
-name = "proteins_data"
+name = "proteins"
 output_root = "artifacts/hypstab_runs"
-device = "cpu"                           # module 1 needs no GPU
+device = "auto"                          # "auto" | "cpu" | "cuda" (module 1 alone needs no GPU)
 seed = 20261202
+
+[geometry]
+manifold = "poincare"
+curvature = 1.0                          # [paper] c = 1 fixed (curvature -1)
 
 [data]
 # [upstream] data.py loads PROTEINS with dgl.data.GINDataset(name='PROTEINS', self_loop=False); DGL's GINDataset
@@ -19,12 +23,65 @@ archive_member = "dataset/PROTEINS/PROTEINS.txt"
 cache_dir = "artifacts/datasets"         # downloaded once, git-ignored
 max_nodes_exclusive = 100                # [upstream] keeps adjacency_matrix().shape[0] < 100; [students 2026-12-01]
                                          # choice for the FIRST experiment, not a permanent limit of the model
+exclude_complete_graphs = true           # [students 2026-12-02] 12 graphs of 4 nodes with all 6 edges: the removed
+                                         # edge is the only empty pair, every repair returns it (p_e = 1 always)
 expected_total_graphs = 1113             # [paper] Table C.2 (unfiltered set)
-expected_kept_graphs = 1045              # measured 2026-12-02 on this file (68 graphs with >= 100 nodes excluded)
+expected_kept_graphs = 1033              # measured 2026-12-02: 1045 with < 100 nodes, minus 12 complete graphs
 
 [split]
 # Split over GRAPHS (positions in the kept list); validation / test graphs are never seen in training.
 seed = 20261203
-train_graphs = 836                       # [students 2026-12-01] 80 / 10 / 10 (upstream 80 / 20 without validation)
-validation_graphs = 104
-test_graphs = 105
+train_graphs = 826                       # [students 2026-12-01] 80 / 10 / 10 of 1033 (upstream 80 / 20 without
+validation_graphs = 103                  # validation)
+test_graphs = 104
+
+[features]
+# Computed from the graph the model SEES (complete train graph; damaged graph at repair).
+# [upstream] drops the PROTEINS node attributes (list_x = None -> identity + degree), which does not transfer to new
+# graphs with arbitrary node order (SBM: validation AUC 0.56). Candidates (Decision 16 item 2), compared by
+# [encoder_sweep]: (b) "laplacian_degree" = [U_k, (degree + 1) / n] (Dwivedi et al. 2020; no HypDiff source; chosen
+# on SBM); (c) "laplacian_degree_tags" = (b) + one-hot node tag (no leakage: node information, not edges).
+# Small graphs: missing eigenvectors -> zero columns. The values below are the defaults until the sweep chooses.
+mode = "laplacian_degree"
+pe_dim = 4                               # [NO SOURCE] placeholder; chosen by the sweep
+pe_augment = "sign"                      # TRAINING only, random sign per graph and eigenvector [Dwivedi et al. 2020]
+tag_count = 3                            # PROTEINS node tags 0 / 1 / 2 (measured 2026-12-02: 15,442 / 15,572 / 877)
+
+[encoder]
+# [round1] paper package, NO edge drop (Decision 15, Decision 16 item 8); trained on the complete train graphs.
+seed = 20261204
+dim = 256
+num_layers = 2
+activation = "relu"
+final_activation = "relu"
+dropout = 0.2
+bias = false
+max_epochs = 2000                        # as SBM [NO SOURCE for collections]
+patience = 200
+learning_rate = 0.001
+weight_decay = 1e-5
+negatives_per_positive = 1
+adjacency_norm = "row"
+grad_clip_norm = 10.0
+edge_drop_mode = "none"
+edge_drop_fraction = 0.0
+edge_drop_loss = "dropped"               # unused with edge_drop_mode = "none"
+
+[encoder_validation]
+# Early stopping / selection: in every VALIDATION graph this share of edges is hidden from the encoder and scored
+# against the same number of non-edges of the complete graph (AUC, pooled). At least 1 edge per graph.
+hidden_fraction = 0.1                    # [NO SOURCE] as SBM
+
+[decoder]
+fermi_dirac_r = 2.0                      # [paper / upstream]
+fermi_dirac_t = 1.0
+
+[encoder_sweep]
+# Decision 16 item 2: encoder only (no diffusion; k plays no role here), every variant on the same graphs / hidden
+# edges; chosen by the best validation AUC (mean over replicates). Run on the GPU laptop:
+#   python scripts/proteins_encoder_sweep.py --zip
+feature_modes = ["laplacian_degree", "laplacian_degree_tags"]   # [students 2026-12-01] options (b) / (c)
+pe_dims = [2, 4, 8]                      # [students 2026-12-02; NO SOURCE] median graph 24 nodes: 16 would be mostly
+                                         # zeros / noise in most graphs
+replicates = 3                           # [NO SOURCE] seeds per variant (one seed could not separate close variants
+                                         # in Decision 14 round 2a)

@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from hypstab.collection.proteins import (  # noqa: E402
-    filter_by_size, load_proteins, proteins_config_from_dict, proteins_summary, save_proteins)
+    filter_graphs, load_proteins, proteins_config_from_dict, proteins_summary, save_proteins)
 from hypstab.collection.data import split_graphs  # noqa: E402
 from hypstab.runinfo import start_run  # noqa: E402
 from scripts.collection_encoder import apply_overrides  # noqa: E402
@@ -39,12 +39,14 @@ def main(argv: list[str] | None = None) -> dict:
     run_dir, _ = start_run(config, args.run_dir)
 
     graphs = load_proteins(config.data, REPO_ROOT)
-    kept, excluded = filter_by_size(graphs, config.data.max_nodes_exclusive)
+    filtered = filter_graphs(graphs, config.data)
+    kept, excluded = filtered.kept, filtered.excluded_by_size
     if len(kept) != config.data.expected_kept_graphs:
         raise SystemExit(f"{len(kept)} graphs kept, config expects {config.data.expected_kept_graphs}")
     split = split_graphs(len(kept), config.split)
-    save_proteins(run_dir / "proteins.npz", kept, excluded, split)
-    summary = proteins_summary(graphs, kept, split)
+    save_proteins(run_dir / "proteins.npz", kept, excluded, split, filtered.excluded_complete)
+    summary = proteins_summary(graphs, kept, split,
+                                excluded_complete=filtered.excluded_complete)
     (run_dir / "proteins_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps({"run_dir": str(run_dir), "kept": summary["kept"]["graphs"],
                       "excluded": summary["excluded_by_size"]["graphs"],

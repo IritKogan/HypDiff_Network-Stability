@@ -5,8 +5,8 @@ NO edge drop). The graphs of a part are put side by side in ONE block-diagonal g
 position * n + local id), so a full-batch epoch encodes all of them at once and no message crosses graphs.
 
 Training (train graphs only, complete): positives = all their edges; negatives = per graph,
-``negatives_per_positive`` x its edge count non-edges of THAT graph (never pairs across graphs), resampled every
-epoch from np.random.default_rng([encoder.seed, 1]). Loss = BCE positives + BCE negatives (as link_loss).
+``negatives_per_positive`` x its edge count non-edges of THAT graph (never pairs across graphs; capped at the
+graph's number of non-edges for small dense graphs), resampled every epoch from np.random.default_rng([encoder.seed, 1]). Loss = BCE positives + BCE negatives (as link_loss).
 
 Laplacian features (features.mode "laplacian_degree", features.pe_augment): eigenvector signs (and, for nearly
 equal eigenvalues, the basis) are arbitrary, so in every TRAINING epoch each graph's eigenvector columns get a random
@@ -140,6 +140,11 @@ def train_collection_encoder(train_graphs: list[CollectionGraph], validation_gra
     val_pos = torch.as_tensor(np.concatenate([val.global_pairs(i, t[1]) for i, t in enumerate(tasks)]), device=device)
     val_neg = torch.as_tensor(np.concatenate([val.global_pairs(i, t[2]) for i, t in enumerate(tasks)]), device=device)
     forbidden = [pair_keys(g.edges, g.node_count) for g in train_graphs]
+    # negatives_per_positive x edges, capped at the graph's number of non-edges: small dense PROTEINS graphs have
+    # fewer non-edges than edges (78 of 1033, e.g. 5 nodes / 9 edges / 1 non-edge) -> all their non-edges are used.
+    # Each group's BCE is its own mean (link_loss), so fewer negatives do not shift the balance. SBM: never capped.
+    negative_counts = [min(len(g.edges) * enc.negatives_per_positive,
+                           g.node_count * (g.node_count - 1) // 2 - len(g.edges)) for g in train_graphs]
 
     model = build_autoencoder(train.features.shape[1], config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=enc.learning_rate, weight_decay=enc.weight_decay)
@@ -149,8 +154,7 @@ def train_collection_encoder(train_graphs: list[CollectionGraph], validation_gra
     for epoch in range(enc.max_epochs):
         model.train()
         negatives = np.concatenate([
-            train.global_pairs(i, sample_non_edges(len(g.edges) * enc.negatives_per_positive, g.node_count,
-                                                   forbidden[i], negative_rng))
+            train.global_pairs(i, sample_non_edges(negative_counts[i], g.node_count, forbidden[i], negative_rng))
             for i, g in enumerate(train_graphs)
         ])
         optimizer.zero_grad()

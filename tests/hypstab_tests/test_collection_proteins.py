@@ -15,6 +15,9 @@ from hypstab.collection.proteins import (
     DatasetError,
     ProteinGraph,
     filter_by_size,
+    filter_graphs,
+    is_complete,
+    random_repair_reference,
     graph_structure,
     load_proteins_config,
     load_saved_proteins,
@@ -152,7 +155,8 @@ def test_summary_counts_on_toy():
 
 def test_config_values_and_round_trip():
     assert CONFIG.data.max_nodes_exclusive == 100
-    assert (CONFIG.split.train_graphs, CONFIG.split.validation_graphs, CONFIG.split.test_graphs) == (836, 104, 105)
+    assert (CONFIG.split.train_graphs, CONFIG.split.validation_graphs, CONFIG.split.test_graphs) == (826, 103, 104)
+    assert CONFIG.data.exclude_complete_graphs and CONFIG.data.expected_kept_graphs == 1033
     again = proteins_config_from_dict(tomllib.loads(proteins_config_to_toml(CONFIG)))
     assert again == CONFIG
 
@@ -167,7 +171,7 @@ def test_config_rejects_unknown_missing_and_inconsistent():
     with pytest.raises(ConfigError, match="missing"):
         proteins_config_from_dict(raw)
     raw = _raw_config()
-    raw["split"]["test_graphs"] = 104
+    raw["split"]["test_graphs"] = 103
     with pytest.raises(ConfigError, match="sum to"):
         proteins_config_from_dict(raw)
     raw = _raw_config()
@@ -177,10 +181,10 @@ def test_config_rejects_unknown_missing_and_inconsistent():
 
 
 def test_split_is_disjoint_and_covers_all_kept_graphs():
-    split = split_graphs(1045, CONFIG.split)
+    split = split_graphs(1033, CONFIG.split)
     joined = np.concatenate([split.train, split.validation, split.test])
-    assert len(joined) == 1045 and len(np.unique(joined)) == 1045
-    assert (len(split.train), len(split.validation), len(split.test)) == (836, 104, 105)
+    assert len(joined) == 1033 and len(np.unique(joined)) == 1033
+    assert (len(split.train), len(split.validation), len(split.test)) == (826, 103, 104)
 
 
 def _cached_archive() -> Path:
@@ -190,8 +194,35 @@ def _cached_archive() -> Path:
 
 @pytest.mark.skipif(not _cached_archive().exists(), reason="PROTEINS archive not cached (run scripts/proteins_data.py)")
 def test_real_file_counts():
-    kept, excluded, split = prepare_proteins(CONFIG, REPO_ROOT)
-    assert len(kept) == 1045 and len(excluded) == 68
+    kept, filtered, split, graphs = prepare_proteins(CONFIG, REPO_ROOT)
+    assert len(graphs) == 1113
+    assert len(kept) == 1033 and len(filtered.excluded_by_size) == 68 and len(filtered.excluded_complete) == 12
+    assert all(graphs[i].node_count == 4 and len(graphs[i].edges) == 6 for i in filtered.excluded_complete)
+    assert not any(is_complete(g) for g in kept)
     assert max(g.node_count for g in kept) == 99 and min(g.node_count for g in kept) == 4
     assert all(isinstance(g, ProteinGraph) for g in kept)
-    assert len(split.test) == 105
+    assert len(split.test) == 104
+
+
+def test_complete_graphs_are_detected_and_excluded():
+    k4 = parse_gin_text("1\n4 0\n0 3 1 2 3\n0 3 0 2 3\n0 3 0 1 3\n0 3 0 1 2\n")[0]
+    toy = parse_gin_text(TOY)
+    assert is_complete(k4) and not any(is_complete(g) for g in toy)
+    graphs = toy + [ProteinGraph(3, 4, k4.edges, k4.node_tags, 1)]
+    result = filter_graphs(graphs, CONFIG.data)
+    assert [g.index for g in result.kept] == [0, 1, 2] and result.excluded_complete == [3]
+    assert result.excluded_by_size == [] and result.excluded == [3]
+    from dataclasses import replace
+
+    keep_all = filter_graphs(graphs, replace(CONFIG.data, exclude_complete_graphs=False))
+    assert len(keep_all.kept) == 4 and keep_all.excluded_complete == []
+
+
+def test_random_repair_reference():
+    # A-B-C-D with 5 of 6 edges, A-C removed (4 visible): candidates = 6 - 4 = 2 (A-C and the one non-edge)
+    assert random_repair_reference(4, 4, 1) == 0.5
+    # 10 nodes, 45 pairs, 12 visible edges, 3 removed: 3 / 33
+    assert random_repair_reference(10, 12, 3) == pytest.approx(3 / 33)
+    assert random_repair_reference(4, 5, 1) == 1.0            # complete graph: the only empty pair is the removed one
+    with pytest.raises(ValueError):
+        random_repair_reference(4, 6, 1)
