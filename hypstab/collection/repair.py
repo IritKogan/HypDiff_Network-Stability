@@ -38,6 +38,7 @@ from hypstab.collection.diffusion import (
     block_adjacency,
     build_denoiser,
     coefficients,
+    community_count,
     folded_noise,
     graph_latent,
     pad_stack,
@@ -87,9 +88,30 @@ class RepairSetting:
     t_star: int = 0
     guidance: float = 0.0
     clip_x0: bool = False
+    community_rule: str = ""     # "" = the same k for every graph (SBM); "per_size" / "fixed" = k from each graph's
+                                 # size with value ``k`` (PROTEINS, Decision 16 item 3; diffusion.community_count)
+
+    def k_for(self, node_count: int) -> int:
+        return community_count(node_count, self.community_rule, self.k) if self.community_rule else self.k
+
+    @property
+    def community(self) -> str:
+        if not self.community_rule:
+            return f"k{self.k}"
+        return f"s{self.k}" if self.community_rule == "per_size" else f"k{self.k}fixed"
 
     @property
     def name(self) -> str:
+        if self.community_rule:
+            c = self.community
+            if self.method == "diffusion":
+                return (f"diffusion_{self.architecture}_L{self.attention_layers}_{c}_t{self.t_star}"
+                        f"_g{self.guidance:g}_clip{int(self.clip_x0)}")
+            if self.method == "guidance_only":
+                return f"guidance_only_{c}_t{self.t_star}_g{self.guidance:g}_clip{int(self.clip_x0)}"
+            if self.method == "clamp_only":
+                return f"clamp_only_{c}"
+            return self.method
         if self.method == "diffusion":
             return (f"diffusion_{self.architecture}_L{self.attention_layers}_k{self.k}_t{self.t_star}"
                     f"_g{self.guidance:g}_clip{int(self.clip_x0)}")
@@ -295,6 +317,9 @@ class RepairResult:
     added: np.ndarray            # (K, m) pair keys of the added edges
     hits: np.ndarray             # (K, m) bool: removed edge j came back in repair k
     seconds: float
+    candidate_keys: np.ndarray | None = None   # (P,) keys of all non-visible pairs (removed + non-edges), sorted
+    mean_score: np.ndarray | None = None       # (P,) score of each candidate, mean over the K repairs (for the
+                                               # DIRECT ranking AUC of deterministic methods, Decision 16 item 6)
 
 
 def repair_damaged_graphs(encoder: nn.Module, denoiser: nn.Module | None, setting: RepairSetting,
@@ -317,7 +342,8 @@ def repair_damaged_graphs(encoder: nn.Module, denoiser: nn.Module | None, settin
         if setting.method == "no_diffusion":
             scores = [fermi_dirac_scores(e.unsqueeze(0), c, config) for e, c in zip(embeddings, candidates)]
         else:
-            latents = [graph_latent(e, g.index, setting.k, config) for e, g in zip(embeddings, graphs)]
+            latents = [graph_latent(e, g.index, setting.k_for(g.node_count), config)
+                       for e, g in zip(embeddings, graphs)]
             if setting.method == "clamp_only":
                 scores = [fermi_dirac_scores(_to_ball(l.x0.clamp(-1.0, 1.0), l, config).unsqueeze(0), c, config)
                           for l, c in zip(latents, candidates)]
@@ -340,7 +366,9 @@ def repair_damaged_graphs(encoder: nn.Module, denoiser: nn.Module | None, settin
         added = top_m_keys(sc, c, len(rem), g.node_count)
         removed_keys = pair_keys(rem, g.node_count)
         hits = np.stack([np.isin(removed_keys, row) for row in added])
-        results.append(RepairResult(added=added, hits=hits, seconds=seconds))
+        results.append(RepairResult(added=added, hits=hits, seconds=seconds,
+                                    candidate_keys=c[:, 0] * g.node_count + c[:, 1],
+                                    mean_score=sc.mean(axis=0)))
     return results
 
 
