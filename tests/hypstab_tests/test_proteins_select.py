@@ -112,6 +112,20 @@ def test_select_script_on_smoke_models(tmp_path):
     else:
         with pytest.raises(SystemExit, match="no passing"):
             select(["--stage", "b"] + small)
+    # counts mode: same damaged graphs / seeds as stage A -> the same pooled measures, plus per-pair counts
+    names = ["diffusion_mlp_L0_s5_t6_g0_clip1", "guidance_only_s5_t6_g0_clip1", "clamp_only_s5"]
+    select(["--counts"] + names + small)
+    for name in names:
+        counts = np.load(run_dir / "selection_counts" / f"{name}.npz")
+        stage_a = json.loads((out / f"{name}.json").read_text())
+        again = json.loads((run_dir / "selection_counts" / f"{name}.json").read_text())
+        assert again["frequency_auc"] == pytest.approx(stage_a["frequency_auc"])
+        assert again["score_auc"] == pytest.approx(stage_a["score_auc"])
+        assert counts["count"].min() >= 0 and counts["count"].max() <= 3 and int(counts["reconstructions"]) == 3
+        assert len(np.unique(counts["graph_index"])) == 4
+        assert counts["removed"].sum() > 0 and (~counts["removed"]).sum() > 0
+    with pytest.raises(SystemExit, match="not stage-A"):
+        select(["--counts", "nonsense"] + small)
     # a different config in the same run dir is refused
     with pytest.raises(SystemExit, match="DIFFERENT config"):
         select(["--stage", "a"] + small + ["--set", "selection.excess_similarity_max=0.5"])

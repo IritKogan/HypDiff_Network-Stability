@@ -4,6 +4,7 @@ Usage (from the repository root, on the GPU laptop; resumable - re-run the same 
     python scripts/proteins_select.py --time 3          # module 6: time a few settings on 3 validation graphs
     python scripts/proteins_select.py --stage a [--zip] # stage A: guidance 0, the whole grid
     python scripts/proteins_select.py --stage b [--zip] # stage B: guidance candidates on the stage-A winner
+    python scripts/proteins_select.py --counts NAME ... [--zip]   # per-pair counts of chosen stage-A settings
         [--run-dir artifacts/hypstab_runs/proteins_denoisers] [--config configs/hypstab/proteins_collection.toml]
         [--set section.key=value ...]
 
@@ -22,6 +23,9 @@ same community / t* / guidance / clip, and its mean excess similarity <= selecti
 winner = the passing setting with the highest frequency_auc. Deterministic baselines are reported by score_auc.
 
 Output in <run dir>/selection/: <setting>.json, selection_summary.csv (one row per setting), choice_<stage>.json.
+--counts NAME ... (students 2026-12-02, uncertainty check of "direction 2"): re-runs the named stage-A settings on the
+SAME damaged graphs / batches / seeds and saves, per damaged graph, every candidate pair's count over the K repairs,
+its score averaged over the repairs and whether it is a removed edge: <run dir>/selection_counts/<name>.npz.
 --time N writes timing.json: seconds per damaged graph for representative settings and a projection of stage A and
 of the test run (time ~ t*, from the t* = 999 measurement; no other source).
 """
@@ -177,6 +181,31 @@ def build_batches(config, graphs) -> list[dict]:
     return batches
 
 
+def run_counts(setting, encoder, denoiser, batches, config, device, path: Path) -> dict:
+    """Per damaged graph: candidate keys, count over the K repairs, mean score, removed flag (concatenated)."""
+    from hypstab.collection.noise_start import pair_counts
+
+    sel = config.selection
+    parts = {name: [] for name in ("graph_index", "node_count", "candidate_key", "count", "mean_score", "removed")}
+    measures = []
+    for batch in batches:
+        results = repair_damaged_graphs(encoder, denoiser, setting, batch["graphs"], batch["visible"],
+                                        batch["removed"], sel.reconstructions, batch["seed"], config, device)
+        for g, r, res in zip(batch["graphs"], batch["removed"], results):
+            measures.append(graph_measures(g.node_count, r, res.added, res.hits, res.candidate_keys,
+                                           res.mean_score, sel.frequency_bins))
+            size = len(res.candidate_keys)
+            parts["graph_index"].append(np.full(size, g.index))
+            parts["node_count"].append(np.full(size, g.node_count))
+            parts["candidate_key"].append(res.candidate_keys)
+            parts["count"].append(pair_counts(res.added, res.candidate_keys))
+            parts["mean_score"].append(res.mean_score.astype(np.float64))
+            parts["removed"].append(np.isin(res.candidate_keys, pair_keys(r, g.node_count)))
+    np.savez_compressed(path, reconstructions=sel.reconstructions,
+                        **{k: np.concatenate(v) for k, v in parts.items()})
+    return dict(setting=setting.name, **pool_measures(measures, sel.frequency_bins))
+
+
 def run_setting(setting, encoder, denoiser, batches, config, device) -> dict:
     sel = config.selection
     start = time.time()
@@ -205,15 +234,16 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--run-dir", default=str(DEFAULT_RUN_DIR))
     parser.add_argument("--stage", choices=("a", "b"), default=None)
     parser.add_argument("--time", type=int, default=0, help="measure run time on this many validation graphs")
+    parser.add_argument("--counts", nargs="+", default=None, help="stage-A setting names: save per-pair counts")
     parser.add_argument("--zip", action="store_true")
     parser.add_argument("--set", dest="overrides", action="append", default=[])
     args = parser.parse_args(argv)
-    if (args.stage is None) == (args.time == 0):
-        parser.error("give exactly one of --stage or --time")
+    if sum([args.stage is not None, args.time > 0, args.counts is not None]) != 1:
+        parser.error("give exactly one of --stage, --time or --counts")
 
     run_dir = Path(args.run_dir)
     config = load_config(args, run_dir)
-    out_dir = run_dir / ("selection_timing" if args.time else "selection")
+    out_dir = run_dir / ("selection_timing" if args.time else "selection_counts" if args.counts else "selection")
     open_selection(config, out_dir)
     device = resolve_device(config.run.device)
     kept, _, split, _ = prepare_proteins(config, REPO_ROOT)
@@ -230,6 +260,12 @@ def main(argv: list[str] | None = None) -> dict:
 
     if args.time:
         settings = timing_settings(config)
+    elif args.counts:
+        grid = {s.name: s for s in stage_a_settings(config)}
+        unknown = [n for n in args.counts if n not in grid]
+        if unknown:
+            raise SystemExit(f"not stage-A settings: {unknown}")
+        settings = [grid[n] for n in args.counts]
     elif args.stage == "a":
         settings = stage_a_settings(config)
     else:
@@ -242,7 +278,7 @@ def main(argv: list[str] | None = None) -> dict:
         settings = stage_b_settings(config, winner)
 
     rows = []
-    if not args.time:
+    if not args.time and not args.counts:
         reference = out_dir / "damaged_graph_no_repair.json"
         if not reference.exists():
             damaged = [adjacency_from_keys(pair_keys(v, g.node_count), g.node_count)
@@ -258,6 +294,12 @@ def main(argv: list[str] | None = None) -> dict:
         if path.exists() and not args.time:
             rows.append(json.loads(path.read_text()))
             continue
+        if args.counts and setting.method != "diffusion":
+            row = run_counts(setting, encoder, None, batches, config, device, out_dir / f"{setting.name}.npz")
+            path.write_text(json.dumps(row), encoding="utf-8")
+            rows.append(row)
+            print(f"[select] counts {setting.name}: freq AUC {row['frequency_auc']:.4f}", flush=True)
+            continue
         denoiser = None
         if setting.method == "diffusion":
             name = denoiser_file_name(setting.architecture, setting.attention_layers, setting.community_rule,
@@ -268,6 +310,12 @@ def main(argv: list[str] | None = None) -> dict:
                 model.load_state_dict(torch.load(run_dir / "denoisers" / f"{name}.pt", map_location=device))
                 loaded[name] = model.to(device).eval()
             denoiser = loaded[name]
+        if args.counts:
+            row = run_counts(setting, encoder, denoiser, batches, config, device, out_dir / f"{setting.name}.npz")
+            path.write_text(json.dumps(row), encoding="utf-8")
+            rows.append(row)
+            print(f"[select] counts {setting.name}: freq AUC {row['frequency_auc']:.4f}", flush=True)
+            continue
         row = run_setting(setting, encoder, denoiser, batches, config, device)
         path.write_text(json.dumps(row), encoding="utf-8")
         rows.append(row)
@@ -275,6 +323,12 @@ def main(argv: list[str] | None = None) -> dict:
               f"return {row['return_rate']:.3f} (random {row['random_reference']:.3f}) excess sim "
               f"{row['excess_similarity']:.2f} MMD deg {row['mmd_degree']:.4f} "
               f"{row['seconds_per_damaged_graph']:.2f} s/graph", flush=True)
+
+    if args.counts:
+        if args.zip:
+            archive = shutil.make_archive(str(run_dir.parent / "proteins_selection_counts"), "zip", root_dir=out_dir)
+            print(f"[select] zip {archive}", flush=True)
+        return {"settings": [r["setting"] for r in rows]}
 
     if args.time:
         result = timing_projection(config, rows, len(split.test))
