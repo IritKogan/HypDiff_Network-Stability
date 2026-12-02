@@ -254,13 +254,19 @@ class DenoiserResult:
 def train_generative_denoiser(latents: list[GraphLatent], edge_lists: list[np.ndarray], architecture: str,
                               config: CollectionConfig, device: torch.device, attention_layers: int = 0,
                               epochs: int | None = None, log_every: int = 0,
-                              community_tag: int | None = None) -> DenoiserResult:
+                              community_tag: int | None = None, size_buckets: int = 1) -> DenoiserResult:
     """Generative x0-prediction training on the COMPLETE train graphs (paper Eq. 8).
 
     Graphs of different sizes (PROTEINS) are zero-padded to the largest one (pad_stack); the loss counts real
     nodes only and the attention never attends to a fake node. With equal sizes (SBM) nothing is padded and the
     computation is the same as before. ``community_tag`` replaces k in the seeds when k differs between graphs
     (rule "per_size": pass the nodes-per-community value); None = all graphs must share one k (SBM).
+
+    ``size_buckets`` > 1 (graphs of different sizes only): the graphs are sorted by size and cut into that many
+    groups of (nearly) equal count; each group is padded only to its own largest graph. One epoch is still ONE
+    optimizer step over ALL train graphs: the gradients of the groups are summed, and each group's squared error is
+    divided by the TOTAL number of real values, so the loss is the same masked MSE as without groups (tested); only
+    the fake-node computation is saved (PROTEINS: median 24 nodes, padded to 99 otherwise).
     """
     den = config.denoiser
     if community_tag is None:
@@ -276,14 +282,28 @@ def train_generative_denoiser(latents: list[GraphLatent], edge_lists: list[np.nd
     noise = torch.Generator(device=device).manual_seed(
         int(np.random.SeedSequence([den.seed, NOISE_STREAM, code, k, attention_layers]).generate_state(1)[0]))
 
-    if len({lat.x0.shape[0] for lat in latents}) == 1:
-        x0 = torch.stack([lat.x0 for lat in latents]).to(device)
-        signs = torch.stack([lat.signs for lat in latents]).to(device)
-        mask = None
+    sizes = [lat.x0.shape[0] for lat in latents]
+    if size_buckets < 1:
+        raise ValueError("size_buckets must be >= 1")
+    if len(set(sizes)) == 1:
+        groups = [np.arange(len(latents))]
     else:
-        x0, mask = pad_stack([lat.x0.to(device) for lat in latents])
-        signs, _ = pad_stack([lat.signs.to(device) for lat in latents])
-    graphs, nodes, dim = x0.shape
+        if architecture == "gcn":
+            raise ValueError("the gcn denoiser is not used with graphs of different sizes")
+        order = np.argsort(np.asarray(sizes), kind="stable")
+        groups = [g for g in np.array_split(order, min(size_buckets, len(latents))) if len(g)]
+    batches = []           # (graph positions, x0, signs, mask or None)
+    for group in groups:
+        if len(set(sizes)) == 1:
+            batches.append((group, torch.stack([lat.x0 for lat in latents]).to(device),
+                            torch.stack([lat.signs for lat in latents]).to(device), None))
+        else:
+            x0_g, mask_g = pad_stack([latents[i].x0.to(device) for i in group])
+            signs_g, _ = pad_stack([latents[i].signs.to(device) for i in group])
+            batches.append((group, x0_g, signs_g, mask_g))
+    real_values = float(sum(sizes)) * latents[0].x0.shape[1]
+    graphs, dim = len(latents), latents[0].x0.shape[1]
+    nodes = max(sizes)
     adjacency = block_adjacency(edge_lists, nodes, device) if architecture == "gcn" else None
     schedule = schedule_of(config)
     model = build_denoiser(architecture, dim, config, attention_layers).to(device)
@@ -293,17 +313,25 @@ def train_generative_denoiser(latents: list[GraphLatent], edge_lists: list[np.nd
     skipped: list[int] = []
     for epoch in range(den.epochs if epochs is None else epochs):
         model.train()
-        t = torch.as_tensor(t_rng.integers(0, schedule.timesteps, size=graphs), device=device)
-        a, s = coefficients(schedule, t, x0.dtype)
-        x_t = a * x0 + s * folded_noise(signs, noise, config.diffusion.angular_noise)
+        t_all = torch.as_tensor(t_rng.integers(0, schedule.timesteps, size=graphs), device=device)
         optimizer.zero_grad()
-        if mask is None:
-            loss = F.mse_loss(model(x_t, t.to(x0.dtype) / schedule.timesteps, adjacency), x0)
-        else:
-            loss = masked_mse(model(x_t, t.to(x0.dtype) / schedule.timesteps, adjacency, mask), x0, mask)
-        bad = not torch.isfinite(loss)
+        loss = torch.zeros((), device=device)
+        bad = False
+        for group, x0, signs, mask in batches:
+            t = t_all[torch.as_tensor(group, device=device)]
+            a, s = coefficients(schedule, t, x0.dtype)
+            x_t = a * x0 + s * folded_noise(signs, noise, config.diffusion.angular_noise)
+            if mask is None:
+                part = F.mse_loss(model(x_t, t.to(x0.dtype) / schedule.timesteps, adjacency), x0)
+            else:
+                prediction = model(x_t, t.to(x0.dtype) / schedule.timesteps, adjacency, mask)
+                part = ((prediction - x0) ** 2 * mask.unsqueeze(-1).to(x0.dtype)).sum() / real_values
+            if not torch.isfinite(part):
+                bad = True
+                break
+            part.backward()
+            loss = loss + part.detach()
         if not bad:
-            loss.backward()
             bad = any(p.grad is not None and not torch.isfinite(p.grad).all() for p in model.parameters())
         if bad:
             skipped.append(epoch)

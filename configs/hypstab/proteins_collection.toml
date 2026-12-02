@@ -91,3 +91,39 @@ replicates = 3                           # [NO SOURCE] seeds per FINALIST (one s
                                          # in Decision 14 round 2a)
 finalists = 2                            # [students 2026-12-02] two stages to save time: stage 1 = every variant once;
                                          # stage 2 = replicates 1 .. 2 for the 2 best of stage 1 -> 10 trainings, not 18
+
+[community]
+# K-means PER GRAPH on the encoder's points (train: complete graph; repair: damaged graph). Decision 16 item 3:
+# k from the graph size, never more than n, never fewer than 1 (no graph excluded because of k). Chosen on validation.
+per_size_candidates = [5, 10, 20]        # [students 2026-12-02; NO SOURCE] s = mean nodes per community:
+                                         # k = max(1, floor(n / s + 0.5)); share of graphs with k = 1: 7% / 24% / 59%
+fixed_candidates = [3]                   # [upstream] graph-collection code: k = 3 for every graph (k = min(3, n))
+max_iter = 40                            # as SBM
+frechet_steps = 100
+frechet_tol = 1e-9
+seed = 20261205
+
+[diffusion]
+timesteps = 1000                         # [paper] T
+radial_delta = 0.4                       # [paper appendix I]
+angular_noise = "folded"                 # [paper appendix C.1]
+clip_x0_candidates = [false, true]       # [students 2026-11-30] compared on validation (sampling only)
+
+[denoiser]
+# Trained GENERATIVELY on the complete train graphs: random t in [0, T), MSE on x0 [paper Eq. 8 / upstream].
+# One epoch = one step over all train graphs together [upstream hyperdiff_graphset]; graphs of different sizes are
+# zero-padded to the largest, the loss counts real nodes only, attention never attends to a fake node (module 2).
+seed = 20261206
+architectures = ["attention", "mlp"]     # [students 2026-12-02, Decision 16 item 4] gcn not trained (copy risk)
+widths = [64, 128, 256, 128, 256, 128]   # [paper Settings]
+attention_layers = [2]                   # [SBM stage A] L2 best; [NO SOURCE] otherwise
+attention_heads = 4                      # [NO SOURCE] as SBM
+epochs = 10000                           # [paper appendix I]
+learning_rate = 1e-4                     # [paper appendix I]
+nonfinite_max_skips = 50                 # Decision 4
+
+[denoiser_batching]
+# Computation only: per epoch the train graphs are processed in groups of similar size (sorted, cut into this many
+# groups of equal count), each padded only to its own largest graph; gradients are summed into ONE step per epoch and
+# the loss is the same masked MSE (tested). Without groups every graph is padded to 99 nodes (median 24): ~3x waste.
+size_buckets = 8                         # [NO SOURCE] computation setting, does not change what is learned

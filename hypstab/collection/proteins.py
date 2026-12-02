@@ -34,6 +34,8 @@ import networkx as nx
 import numpy as np
 
 from hypstab.collection.config import (
+    CollectionDenoiserSection,
+    CollectionDiffusionSection,
     EncoderValidationSection,
     FeaturesSection,
     GraphSplitSection,
@@ -102,6 +104,60 @@ class EncoderSweepSection:
 
 
 @dataclass(frozen=True)
+class ProteinsCommunitySection:
+    """Per-graph K-means communities (Decision 16 item 3). Candidate settings, compared on validation:
+    k = max(1, floor(n / s + 0.5)) for s in per_size_candidates, and k = min(v, n) for v in fixed_candidates."""
+    per_size_candidates: tuple[int, ...]
+    fixed_candidates: tuple[int, ...]
+    max_iter: int
+    frechet_steps: int
+    frechet_tol: float
+    seed: int
+
+    def validate(self) -> None:
+        if not self.per_size_candidates and not self.fixed_candidates:
+            raise ConfigError("community: at least one candidate setting is needed")
+        for key in ("per_size_candidates", "fixed_candidates"):
+            values = getattr(self, key)
+            if len(set(values)) != len(values) or any(v < 1 for v in values):
+                raise ConfigError(f"community.{key} must be distinct integers >= 1, got {list(values)}")
+        for name in ("max_iter", "frechet_steps"):
+            if getattr(self, name) < 1:
+                raise ConfigError(f"community.{name} must be >= 1")
+        if not self.frechet_tol > 0 or self.seed < 0:
+            raise ConfigError("community.frechet_tol must be > 0 and community.seed >= 0")
+
+
+@dataclass(frozen=True)
+class DenoiserBatchingSection:
+    """Computation only (the loss and the one-step-per-epoch rule are unchanged): graphs sorted by size and cut
+    into size_buckets groups, each padded only to its own largest graph (diffusion.train_generative_denoiser)."""
+    size_buckets: int
+
+    def validate(self) -> None:
+        if self.size_buckets < 1:
+            raise ConfigError(f"denoiser_batching.size_buckets must be >= 1, got {self.size_buckets}")
+
+
+def community_settings(section: ProteinsCommunitySection) -> list[tuple[str, int]]:
+    return ([("per_size", s) for s in section.per_size_candidates]
+            + [("fixed", v) for v in section.fixed_candidates])
+
+
+def community_setting_name(rule: str, value: int) -> str:
+    return f"s{value}" if rule == "per_size" else f"k{value}"
+
+
+def community_setting_tag(rule: str, value: int) -> int:
+    """Number that replaces k in the denoiser seeds (different for every setting)."""
+    return value if rule == "per_size" else 1000 + value
+
+
+def denoiser_file_name(architecture: str, layers: int, rule: str, value: int) -> str:
+    return f"{architecture}_L{layers}_{community_setting_name(rule, value)}"
+
+
+@dataclass(frozen=True)
 class ProteinsConfig:
     run: RunSection
     geometry: GeometrySection
@@ -112,6 +168,10 @@ class ProteinsConfig:
     encoder_validation: EncoderValidationSection
     decoder: DecoderSection
     encoder_sweep: EncoderSweepSection
+    community: ProteinsCommunitySection
+    diffusion: CollectionDiffusionSection
+    denoiser: CollectionDenoiserSection
+    denoiser_batching: DenoiserBatchingSection
 
     def validate(self) -> None:
         for f in fields(self):
@@ -124,6 +184,11 @@ class ProteinsConfig:
             raise ConfigError("encoder.edge_drop_mode must be 'none' (Decision 15 / 16 item 8)")
         if "laplacian_degree_tags" in self.encoder_sweep.feature_modes and self.features.tag_count < 1:
             raise ConfigError("encoder_sweep uses node tags: features.tag_count must be >= 1")
+        if "gcn" in self.denoiser.architectures:
+            raise ConfigError("denoiser.architectures: gcn is not used on PROTEINS (Decision 16 item 4)")
+        from hypstab.diffusion.schedule import DiffusionSchedule
+
+        DiffusionSchedule(self.diffusion.timesteps, self.diffusion.radial_delta, self.geometry.curvature)
 
 
 def proteins_config_from_dict(raw: dict[str, Any]) -> ProteinsConfig:
