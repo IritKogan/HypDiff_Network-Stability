@@ -84,9 +84,14 @@ class EncoderSweepSection:
     """Decision 16 item 2: encoder-only comparison of node features on the VALIDATION graphs."""
     feature_modes: tuple[str, ...]
     pe_dims: tuple[int, ...]
-    replicates: int              # seeds per variant: replicate 0 = encoder.seed, r >= 1 derived (replicate_seed)
+    replicates: int              # seeds per FINALIST: replicate 0 = encoder.seed, r >= 1 derived (replicate_seed)
+    finalists: int               # two stages: every variant once (replicate 0), then replicates 1 .. replicates - 1
+                                 # only for the `finalists` best variants of stage 1 (students 2026-12-02)
 
     def validate(self) -> None:
+        variants = len(self.feature_modes) * len(self.pe_dims)
+        if not 1 <= self.finalists <= variants:
+            raise ConfigError(f"encoder_sweep.finalists must be in [1, {variants}], got {self.finalists}")
         _unique_nonempty("encoder_sweep.feature_modes", self.feature_modes)
         _unique_nonempty("encoder_sweep.pe_dims", self.pe_dims)
         for mode in self.feature_modes:
@@ -403,6 +408,12 @@ def variant_config(config: ProteinsConfig, mode: str, pe_dim: int, replicate: in
 
     return replace(config, features=replace(config.features, mode=mode, pe_dim=pe_dim),
                    encoder=replace(config.encoder, seed=replicate_seed(config.encoder.seed, replicate)))
+
+
+def choose_finalists(stage_one: list[dict], count: int) -> list[tuple[str, int]]:
+    """The ``count`` best (feature_mode, pe_dim) by the stage-1 validation AUC (replicate 0); ties -> config order."""
+    order = sorted(range(len(stage_one)), key=lambda i: (-stage_one[i]["best_val_auc"], i))
+    return [(stage_one[i]["feature_mode"], stage_one[i]["pe_dim"]) for i in order[:count]]
 
 
 def variant_name(mode: str, pe_dim: int, replicate: int) -> str:

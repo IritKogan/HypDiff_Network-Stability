@@ -5,8 +5,9 @@ Usage (from the repository root, on the GPU laptop; resumable - re-run the same 
         [--run-dir artifacts/hypstab_runs/proteins_encoder_sweep] [--set section.key=value ...] [--smoke] [--zip]
         [--log-every 100]
 
-Every variant = (feature mode, pe_dim, replicate) from [encoder_sweep]; all variants use the same data, split and
-hidden validation edges (paired). Only train graphs (complete) are used for training and only validation graphs
+Two stages (students 2026-12-02): stage 1 trains every (feature mode, pe_dim) once (replicate 0); stage 2 trains
+replicates 1 .. replicates - 1 only for the encoder_sweep.finalists best of stage 1 (validation AUC). All variants
+use the same data, split and hidden validation edges (paired); the choice = best mean over a finalist's replicates. Only train graphs (complete) are used for training and only validation graphs
 for early stopping / the score; test graphs are never read. k (communities) plays no role here: the encoder is
 chosen before the diffusion stage.
 
@@ -14,7 +15,8 @@ Saves in the run directory: config.toml, run_info.json, proteins_summary.json, r
 Adamic-Adar, spectral on the same validation task), variants/<name>/{encoder.pt, history.json, result.json}
 (result.json = done marker), sweep_summary.csv (one row per variant), sweep_overview.json (per feature mode and
 pe_dim: mean / min / max of the best validation AUC over replicates, the best variant, references).
---smoke: 40 train / 10 validation graphs, 5 epochs, one replicate, pe_dims [2] -> checks the pipeline in ~1 min.
+--smoke: 40 train / 10 validation graphs, 5 epochs, pe_dims [2], 2 replicates for 1 finalist (3 trainings)
+-> checks both stages in ~1 min.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from hypstab.collection.encoder import train_collection_encoder  # noqa: E402
 from hypstab.collection.proteins import (  # noqa: E402
+    choose_finalists,
     filter_graphs,
     load_proteins,
     proteins_config_from_dict,
@@ -71,14 +74,18 @@ def open_run(config, run_dir: Path) -> torch.device:
     return device
 
 
-def overview(rows: list[dict], references: dict) -> dict:
+def overview(rows: list[dict], references: dict, finalists: list[tuple[str, int]]) -> dict:
+    """Per (mode, pe_dim): mean / min / max over its replicates. The choice = the best MEAN among the finalists (only
+    they have every replicate; a non-finalist has one value and is shown for reference)."""
     groups: dict[tuple[str, int], list[float]] = {}
     for row in rows:
         groups.setdefault((row["feature_mode"], row["pe_dim"]), []).append(row["best_val_auc"])
-    table = [{"feature_mode": mode, "pe_dim": pe, "replicates": len(v), "mean": float(np.mean(v)),
-              "min": float(np.min(v)), "max": float(np.max(v))} for (mode, pe), v in sorted(groups.items())]
-    best = max(table, key=lambda r: r["mean"]) if table else None
-    return {"variants": table, "best_by_mean": best, "references": references}
+    table = [{"feature_mode": mode, "pe_dim": pe, "finalist": (mode, pe) in finalists, "replicates": len(v),
+              "mean": float(np.mean(v)), "min": float(np.min(v)), "max": float(np.max(v))}
+             for (mode, pe), v in sorted(groups.items())]
+    best = max((r for r in table if r["finalist"]), key=lambda r: r["mean"])
+    return {"variants": table, "finalists": [list(f) for f in finalists], "best_by_mean": best,
+            "references": references}
 
 
 def main(argv: list[str] | None = None) -> dict:
@@ -96,7 +103,8 @@ def main(argv: list[str] | None = None) -> dict:
     if args.smoke:
         raw["encoder"]["max_epochs"] = 5
         raw["encoder_sweep"]["pe_dims"] = [2]
-        raw["encoder_sweep"]["replicates"] = 1
+        raw["encoder_sweep"]["replicates"] = 2          # exercises stage 2: 2 variants + 1 more for the finalist
+        raw["encoder_sweep"]["finalists"] = 1
     config = proteins_config_from_dict(raw)
     run_dir = Path(args.run_dir) if args.run_dir else (DEFAULT_RUN_DIR.with_name(DEFAULT_RUN_DIR.name + "_smoke")
                                                        if args.smoke else DEFAULT_RUN_DIR)
@@ -124,37 +132,44 @@ def main(argv: list[str] | None = None) -> dict:
     print(f"[sweep] references {references}", flush=True)
 
     sweep = config.encoder_sweep
-    rows: list[dict] = []
-    for mode in sweep.feature_modes:
-        for pe_dim in sweep.pe_dims:
-            for replicate in range(sweep.replicates):
-                name = variant_name(mode, pe_dim, replicate)
-                out = run_dir / "variants" / name
-                done = out / "result.json"
-                if done.exists():
-                    rows.append(json.loads(done.read_text(encoding="utf-8")))
-                    print(f"[sweep] {name} done before: {rows[-1]['best_val_auc']:.4f}", flush=True)
-                    continue
-                out.mkdir(parents=True, exist_ok=True)
-                cfg = variant_config(config, mode, pe_dim, replicate)
-                start = time.time()
-                result = train_collection_encoder(train, validation, cfg, device, log_every=args.log_every)
-                torch.save(result.model.state_dict(), out / "encoder.pt")
-                (out / "history.json").write_text(json.dumps(result.history), encoding="utf-8")
-                row = {"variant": name, "feature_mode": mode, "pe_dim": pe_dim, "replicate": replicate,
-                       "encoder_seed": cfg.encoder.seed, "best_val_auc": result.history["best_val_auc"],
-                       "best_epoch": result.history["best_epoch"], "epochs_run": result.history["epochs_run"],
-                       "seconds": round(time.time() - start, 1)}
-                done.write_text(json.dumps(row, indent=2), encoding="utf-8")
-                rows.append(row)
-                print(f"[sweep] {name}: best val AUC {row['best_val_auc']:.4f} at epoch {row['best_epoch']} "
-                      f"({row['seconds']} s)", flush=True)
+
+    def run_variant(mode: str, pe_dim: int, replicate: int) -> dict:
+        name = variant_name(mode, pe_dim, replicate)
+        out = run_dir / "variants" / name
+        done = out / "result.json"
+        if done.exists():
+            row = json.loads(done.read_text(encoding="utf-8"))
+            print(f"[sweep] {name} done before: {row['best_val_auc']:.4f}", flush=True)
+            return row
+        out.mkdir(parents=True, exist_ok=True)
+        cfg = variant_config(config, mode, pe_dim, replicate)
+        start = time.time()
+        result = train_collection_encoder(train, validation, cfg, device, log_every=args.log_every)
+        torch.save(result.model.state_dict(), out / "encoder.pt")
+        (out / "history.json").write_text(json.dumps(result.history), encoding="utf-8")
+        row = {"variant": name, "feature_mode": mode, "pe_dim": pe_dim, "replicate": replicate,
+               "encoder_seed": cfg.encoder.seed, "best_val_auc": result.history["best_val_auc"],
+               "best_epoch": result.history["best_epoch"], "epochs_run": result.history["epochs_run"],
+               "seconds": round(time.time() - start, 1)}
+        done.write_text(json.dumps(row, indent=2), encoding="utf-8")
+        print(f"[sweep] {name}: best val AUC {row['best_val_auc']:.4f} at epoch {row['best_epoch']} "
+              f"({row['seconds']} s)", flush=True)
+        return row
+
+    print("[sweep] stage 1: every variant once", flush=True)
+    stage_one = [run_variant(mode, pe_dim, 0) for mode in sweep.feature_modes for pe_dim in sweep.pe_dims]
+    finalists = choose_finalists(stage_one, sweep.finalists)
+    (run_dir / "finalists.json").write_text(json.dumps(finalists), encoding="utf-8")
+    print(f"[sweep] stage 2: replicates 1 .. {sweep.replicates - 1} for finalists {finalists}", flush=True)
+    rows = list(stage_one)
+    for mode, pe_dim in finalists:
+        rows += [run_variant(mode, pe_dim, r) for r in range(1, sweep.replicates)]
 
     with (run_dir / "sweep_summary.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    result = overview(rows, references)
+    result = overview(rows, references, finalists)
     (run_dir / "sweep_overview.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"[sweep] overview {json.dumps(result['variants'])}", flush=True)
     print(f"[sweep] best by mean {result['best_by_mean']}", flush=True)

@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from hypstab.collection.proteins import (
+    choose_finalists,
     load_proteins_config,
     parse_gin_text,
     proteins_config_from_dict,
@@ -33,6 +34,7 @@ def _raw() -> dict:
 def test_sweep_values_from_the_plan():
     assert CONFIG.encoder_sweep.feature_modes == ("laplacian_degree", "laplacian_degree_tags")
     assert CONFIG.encoder_sweep.pe_dims == (2, 4, 8)
+    assert (CONFIG.encoder_sweep.replicates, CONFIG.encoder_sweep.finalists) == (3, 2)
     assert CONFIG.features.tag_count == 3 and CONFIG.encoder.edge_drop_mode == "none"
 
 
@@ -40,6 +42,8 @@ def test_sweep_values_from_the_plan():
     ("encoder_sweep", "feature_modes", ["identity"], "not a Laplacian mode"),
     ("encoder_sweep", "pe_dims", [2, 2], "without repeats"),
     ("encoder_sweep", "replicates", 0, "replicates"),
+    ("encoder_sweep", "finalists", 7, "finalists"),
+    ("encoder_sweep", "finalists", 0, "finalists"),
     ("features", "tag_count", 0, "tag_count"),
     ("encoder", "edge_drop_mode", "fixed", "edge_drop"),
 ])
@@ -61,6 +65,15 @@ def test_variants_change_only_features_and_seed():
     assert replicate_seed(5, 1) == replicate_seed(5, 1) != replicate_seed(5, 2)
     assert variant_name("laplacian_degree", 4, 1) == "lap_pe4_r1"
     assert variant_name("laplacian_degree_tags", 2, 0) == "lap_tags_pe2_r0"
+
+
+def test_choose_finalists_by_stage_one_auc_ties_in_config_order():
+    rows = [{"feature_mode": "a", "pe_dim": 2, "best_val_auc": 0.70},
+            {"feature_mode": "a", "pe_dim": 4, "best_val_auc": 0.80},
+            {"feature_mode": "b", "pe_dim": 2, "best_val_auc": 0.75},
+            {"feature_mode": "b", "pe_dim": 4, "best_val_auc": 0.80}]
+    assert choose_finalists(rows, 2) == [("a", 4), ("b", 4)]
+    assert choose_finalists(rows, 3) == [("a", 4), ("b", 4), ("b", 2)]
 
 
 def test_reference_aucs_are_valid_numbers():
@@ -93,6 +106,10 @@ def test_smoke_sweep_runs_and_resumes(tmp_path, capsys):
     run_dir = tmp_path / "sweep"
     first = main(["--smoke", "--run-dir", str(run_dir), "--log-every", "0"])
     assert [v["feature_mode"] for v in first["variants"]] == ["laplacian_degree", "laplacian_degree_tags"]
+    # stage 1: both variants once; stage 2: one more replicate for the single finalist -> 3 trainings
+    assert sorted(v["replicates"] for v in first["variants"]) == [1, 2]
+    assert len(list((run_dir / "variants").iterdir())) == 3
+    assert first["best_by_mean"]["finalist"] and first["best_by_mean"]["replicates"] == 2
     assert (run_dir / "sweep_summary.csv").exists() and (run_dir / "references.json").exists()
     summary = json.loads((run_dir / "proteins_summary.json").read_text())
     assert summary["kept"]["graphs"] == 1033 and summary["excluded_complete"]["graphs"] == 12

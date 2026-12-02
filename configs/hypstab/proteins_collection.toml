@@ -83,5 +83,7 @@ fermi_dirac_t = 1.0
 feature_modes = ["laplacian_degree", "laplacian_degree_tags"]   # [students 2026-12-01] options (b) / (c)
 pe_dims = [2, 4, 8]                      # [students 2026-12-02; NO SOURCE] median graph 24 nodes: 16 would be mostly
                                          # zeros / noise in most graphs
-replicates = 3                           # [NO SOURCE] seeds per variant (one seed could not separate close variants
+replicates = 3                           # [NO SOURCE] seeds per FINALIST (one seed could not separate close variants
                                          # in Decision 14 round 2a)
+finalists = 2                            # [students 2026-12-02] two stages to save time: stage 1 = every variant once;
+                                         # stage 2 = replicates 1 .. 2 for the 2 best of stage 1 -> 10 trainings, not 18
