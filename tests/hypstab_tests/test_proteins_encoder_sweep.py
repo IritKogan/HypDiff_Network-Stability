@@ -36,6 +36,7 @@ def test_sweep_values_from_the_plan():
     assert CONFIG.encoder_sweep.pe_dims == (2, 4, 8)
     assert (CONFIG.encoder_sweep.replicates, CONFIG.encoder_sweep.finalists) == (3, 2)
     assert CONFIG.features.tag_count == 3 and CONFIG.encoder.edge_drop_mode == "none"
+    assert (CONFIG.features.mode, CONFIG.features.pe_dim) == ("laplacian_degree_tags", 8)      # chosen 2026-12-02
 
 
 @pytest.mark.parametrize("section, key, value, message", [

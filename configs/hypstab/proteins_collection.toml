@@ -41,9 +41,13 @@ test_graphs = 104
 # graphs with arbitrary node order (SBM: validation AUC 0.56). Candidates (Decision 16 item 2), compared by
 # [encoder_sweep]: (b) "laplacian_degree" = [U_k, (degree + 1) / n] (Dwivedi et al. 2020; no HypDiff source; chosen
 # on SBM); (c) "laplacian_degree_tags" = (b) + one-hot node tag (no leakage: node information, not edges).
-# Small graphs: missing eigenvectors -> zero columns. The values below are the defaults until the sweep chooses.
-mode = "laplacian_degree"
-pe_dim = 4                               # [NO SOURCE] placeholder; chosen by the sweep
+# Small graphs: missing eigenvectors -> zero columns.
+# CHOSEN 2026-12-02 by the sweep (GTX 1660 Ti, d9c5407, 103 validation graphs, best validation AUC): with tags pe 8
+# 0.887 (mean of 3; 0.880-0.897), pe 4 0.883 (0.875-0.893; pe 8 higher in all 3 paired seeds by 0.002-0.005),
+# pe 2 0.855; without tags pe 2 / 4 / 8 0.843 / 0.825 / 0.831 (one seed each). References: spectral 0.830, Adamic-Adar
+# 0.783, common neighbours 0.778. Students approved (c) + pe_dim 8.
+mode = "laplacian_degree_tags"
+pe_dim = 8
 pe_augment = "sign"                      # TRAINING only, random sign per graph and eigenvector [Dwivedi et al. 2020]
 tag_count = 3                            # PROTEINS node tags 0 / 1 / 2 (measured 2026-12-02: 15,442 / 15,572 / 877)
 
