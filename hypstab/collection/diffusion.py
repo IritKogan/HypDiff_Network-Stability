@@ -62,6 +62,10 @@ def community_seed(base_seed: int, k: int, graph_index: int) -> int:
 
 
 COMMUNITY_RULES = ("fixed", "per_size")
+# Spread of the tangent coordinates at or below which a graph is "every node on its centre" (graph_latent).
+# Measured 2026-12-02: float noise of identical points ~5e-10; smallest real spread on PROTEINS 2.7e-3 (median
+# 0.008-0.028); SBM ~0.02. [NO SOURCE] numerical tolerance, 3+ orders of magnitude from both.
+DEGENERATE_STD = 1e-6
 
 
 def community_count(node_count: int, rule: str, value: int) -> int:
@@ -114,7 +118,15 @@ def graph_latent(embeddings: Tensor, graph_index: int, k: int, config: Collectio
     node_centers = centers[labels]
     tangent = geo.logmap(node_centers, embeddings, c)
     mean, std = tangent.mean(), tangent.std()
-    x0 = (tangent - mean) / std
+    if std <= DEGENERATE_STD:
+        # Every node sits on its community centre: k >= the number of distinct points. Happens on small PROTEINS
+        # graphs whose structurally identical nodes get identical features and so identical points (graph 85: 7
+        # nodes, 3 distinct points, k = 3; 46 of 1033 graphs at k = 3, none with k from the size). Dividing would turn
+        # 0 / 0 into NaN, or float noise (~5e-10) into unit-size coordinates. The latent is exactly 0 instead.
+        std = torch.ones_like(std)
+        x0 = torch.zeros_like(tangent)
+    else:
+        x0 = (tangent - mean) / std
     if not torch.isfinite(x0).all():
         raise ValueError(f"non-finite latent coordinates (graph {graph_index}, k = {k})")
     signs = torch.sign(geo.logmap0(centers, c))[labels]

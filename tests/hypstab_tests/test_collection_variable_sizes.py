@@ -247,3 +247,18 @@ def test_repair_of_a_small_graph_same_alone_and_with_a_larger_one(encoder, metho
         u, w = r.added // g.node_count, r.added % g.node_count
         assert (u < w).all() and (w < g.node_count).all()
         assert not np.isin(r.added, v[:, 0] * g.node_count + v[:, 1]).any()
+
+
+def test_latent_of_a_graph_whose_nodes_all_sit_on_their_centres():
+    """Structurally identical nodes get identical points (graph 85 of PROTEINS: 7 nodes, 3 distinct points). With
+    k = number of distinct points every node is ON its centre: the spread is exactly 0 and the latent must be
+    exactly 0 (not 0 / 0), and it must decode back to the same points."""
+    from hypstab.collection.diffusion import latent_to_ball
+
+    g = torch.Generator().manual_seed(0)
+    distinct = 0.3 * torch.rand((3, CONFIG.encoder.dim), generator=g) / CONFIG.encoder.dim ** 0.5
+    points = distinct[torch.tensor([0, 0, 0, 1, 2, 1, 1])]
+    latent = graph_latent(points, 85, 3, CONFIG)
+    assert torch.equal(latent.x0, torch.zeros_like(latent.x0)) and latent.std.item() == 1.0
+    torch.testing.assert_close(latent_to_ball(latent.x0, latent, CONFIG), points, rtol=1e-5, atol=1e-6)
+    assert torch.isfinite(graph_latent(points, 85, 2, CONFIG).x0).all()            # k < distinct: normal path
