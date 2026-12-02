@@ -43,6 +43,7 @@ pe_augment = "sign"                      # TRAINING only: "sign" = random sign p
                                          # 2020]; "rotation" = random orthogonal k x k matrix per graph [NO SOURCE];
                                          # "none". CPU check 2026-11-30 (400 graphs, 100 epochs, validation AUC):
                                          # sign 0.628 (still rising), rotation 0.610, identity_degree 0.559
+tag_count = 0                            # SBM graphs have no node tags (key added 2026-12-02, Decision 16)
 
 [encoder]
 # [round1] paper package, but NO edge drop (Decision 15); trained on the complete train graphs.

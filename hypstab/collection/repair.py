@@ -40,6 +40,7 @@ from hypstab.collection.diffusion import (
     coefficients,
     folded_noise,
     graph_latent,
+    pad_stack,
     schedule_of,
 )
 from hypstab.collection.encoder import encode_graphs
@@ -169,7 +170,12 @@ def _to_ball(x0: Tensor, latent: GraphLatent, config: CollectionConfig) -> Tenso
 
 @dataclass
 class StackedLatents:
-    """B damaged graphs x K reconstructions as one batch of B*K rows (graph b = rows b*K .. b*K + K - 1)."""
+    """B damaged graphs x K reconstructions as one batch of B*K rows (graph b = rows b*K .. b*K + K - 1).
+
+    Graphs of different sizes (PROTEINS) are zero-padded to the largest (diffusion.pad_stack): ``mask`` (B*K, n)
+    marks the real nodes and ``node_counts`` the size of each graph; with equal sizes (SBM) mask is None and
+    nothing changes.
+    """
     x0: Tensor            # (B*K, n, dim)
     signs: Tensor         # (B*K, n, dim)
     node_centers: Tensor  # (B*K, n, dim)
@@ -177,14 +183,34 @@ class StackedLatents:
     std: Tensor           # (B*K, 1, 1)
     graphs: int
     reconstructions: int
+    mask: Tensor | None = None          # (B*K, n) True = real node; None = no padding
+    node_counts: tuple[int, ...] = ()   # real node count of each of the B graphs
 
     @classmethod
     def build(cls, latents: list[GraphLatent], reconstructions: int) -> "StackedLatents":
+        counts = tuple(int(l.x0.shape[0]) for l in latents)
+        padded = len(set(counts)) > 1
+
         def rep(values):
-            return torch.stack(values).repeat_interleave(reconstructions, dim=0)
+            stacked = pad_stack(values)[0] if padded else torch.stack(values)
+            return stacked.repeat_interleave(reconstructions, dim=0)
+        mask = pad_stack([l.x0 for l in latents])[1].repeat_interleave(reconstructions, dim=0) if padded else None
         return cls(rep([l.x0 for l in latents]), rep([l.signs for l in latents]),
                    rep([l.node_centers for l in latents]), rep([l.mean.reshape(1, 1) for l in latents]),
-                   rep([l.std.reshape(1, 1) for l in latents]), len(latents), reconstructions)
+                   rep([l.std.reshape(1, 1) for l in latents]), len(latents), reconstructions, mask, counts)
+
+    def start_noise(self, generator: torch.Generator, mode: str) -> Tensor:
+        """Folded noise for the start of the chain. Equal sizes: ONE draw for all rows (as before). Padded: one
+        draw per graph over its REAL nodes only, in graph order, zeros on fake nodes - so a graph's noise does not
+        depend on the size of the other graphs in the batch (tested)."""
+        if self.mask is None:
+            return folded_noise(self.signs, generator, mode)
+        noise = torch.zeros_like(self.signs)
+        k = self.reconstructions
+        for b, n in enumerate(self.node_counts):
+            rows = slice(b * k, (b + 1) * k)
+            noise[rows, :n] = folded_noise(self.signs[rows, :n], generator, mode)
+        return noise
 
     def to_ball(self, x0: Tensor, config: CollectionConfig) -> Tensor:
         geo = get_geometry(config.geometry.manifold)
@@ -219,7 +245,12 @@ def guidance_step(x0_hat: Tensor, stacked: StackedLatents, known: list[Tensor], 
         if not loss.requires_grad:
             return x0_hat
         grad, = torch.autograd.grad(loss, x)
-    rms = grad.pow(2).mean(dim=(1, 2), keepdim=True).sqrt()
+    if stacked.mask is None:
+        rms = grad.pow(2).mean(dim=(1, 2), keepdim=True).sqrt()
+    else:   # mean over REAL nodes only (fake nodes have zero gradient and must not dilute the scale)
+        real = stacked.mask.unsqueeze(-1).to(grad.dtype)
+        rms = ((grad.pow(2) * real).sum(dim=(1, 2), keepdim=True)
+               / (real.sum(dim=(1, 2), keepdim=True) * grad.shape[-1])).sqrt()
     step = torch.where(rms > 0, grad / rms.clamp_min(1e-12), torch.zeros_like(grad))
     return (x0_hat - strength * step).detach()
 
@@ -234,7 +265,7 @@ def reverse_chain(stacked: StackedLatents, denoiser: nn.Module | None, setting: 
     generator = torch.Generator(device=device).manual_seed(noise_seed)
     t = torch.full((rows,), setting.t_star, device=device, dtype=torch.long)
     a, s = coefficients(schedule, t, stacked.x0.dtype)
-    x_t = a * stacked.x0 + s * folded_noise(stacked.signs, generator, config.diffusion.angular_noise)
+    x_t = a * stacked.x0 + s * stacked.start_noise(generator, config.diffusion.angular_noise)
     adjacency = None
     if setting.method == "diffusion" and setting.architecture == "gcn":
         adjacency = block_adjacency([e for e in visible_edges for _ in range(stacked.reconstructions)], n, device)
@@ -244,7 +275,10 @@ def reverse_chain(stacked: StackedLatents, denoiser: nn.Module | None, setting: 
         t = torch.full((rows,), step, device=device, dtype=torch.long)
         a, s = coefficients(schedule, t, x_t.dtype)
         if setting.method == "diffusion":
-            x0_hat = denoiser(x_t, t.to(x_t.dtype) / schedule.timesteps, adjacency)
+            if stacked.mask is None:
+                x0_hat = denoiser(x_t, t.to(x_t.dtype) / schedule.timesteps, adjacency)
+            else:
+                x0_hat = denoiser(x_t, t.to(x_t.dtype) / schedule.timesteps, adjacency, stacked.mask)
         else:                                       # guidance_only: no network, naive inverse of the signal scale
             x0_hat = x_t / a
         if setting.clip_x0:
@@ -271,13 +305,13 @@ def repair_damaged_graphs(encoder: nn.Module, denoiser: nn.Module | None, settin
     import time
 
     start = time.time()
-    n = graphs[0].node_count
-    if any(g.node_count != n for g in graphs):
-        raise ValueError("a batch needs graphs with the same node count")
-    candidates = [candidate_pairs(v, n) for v in visible]
+    sizes = [g.node_count for g in graphs]          # may differ (PROTEINS): candidates / scores per graph
+    if setting.method == "diffusion" and setting.architecture == "gcn" and len(set(sizes)) > 1:
+        raise ValueError("the gcn denoiser is not used with graphs of different sizes (Decision 16 item 4)")
+    candidates = [candidate_pairs(v, n) for v, n in zip(visible, sizes)]
     scores: list[np.ndarray]
     if setting.method in ("common_neighbours", "adamic_adar"):
-        scores = [structural_scores(v, n, c, setting.method)[None] for v, c in zip(visible, candidates)]
+        scores = [structural_scores(v, n, c, setting.method)[None] for v, n, c in zip(visible, sizes, candidates)]
     else:
         embeddings = encode_graphs(encoder, graphs, visible, config, device)
         if setting.method == "no_diffusion":
@@ -292,7 +326,7 @@ def repair_damaged_graphs(encoder: nn.Module, denoiser: nn.Module | None, settin
                 x0_hat = reverse_chain(stacked, denoiser, setting, visible, noise_seed, config, device)
                 points = stacked.to_ball(x0_hat, config)
                 k = reconstructions
-                scores = [fermi_dirac_scores(points[b * k:(b + 1) * k], c, config)
+                scores = [fermi_dirac_scores(points[b * k:(b + 1) * k, :sizes[b]], c, config)
                           for b, c in enumerate(candidates)]
             else:
                 raise ValueError(f"unknown method {setting.method!r}")
@@ -303,8 +337,8 @@ def repair_damaged_graphs(encoder: nn.Module, denoiser: nn.Module | None, settin
             raise RuntimeError(f"non-finite repair scores ({setting.name}, graph {g.index})")
         if sc.shape[0] == 1:
             sc = np.repeat(sc, reconstructions, 0)
-        added = top_m_keys(sc, c, len(rem), n)
-        removed_keys = pair_keys(rem, n)
+        added = top_m_keys(sc, c, len(rem), g.node_count)
+        removed_keys = pair_keys(rem, g.node_count)
         hits = np.stack([np.isin(removed_keys, row) for row in added])
         results.append(RepairResult(added=added, hits=hits, seconds=seconds))
     return results

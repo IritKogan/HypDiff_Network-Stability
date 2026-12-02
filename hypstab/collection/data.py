@@ -109,15 +109,47 @@ def laplacian_eigenvectors(visible_edges: np.ndarray, node_count: int, k: int) -
     return vectors[:, 1:k + 1]
 
 
-def node_features(visible_edges: np.ndarray, node_count: int, mode: str, pe_dim: int = 0) -> torch.Tensor:
-    """Node features from the edges the model sees (complete train graph or damaged graph)."""
+def padded_laplacian_eigenvectors(visible_edges: np.ndarray, node_count: int, k: int) -> np.ndarray:
+    """(n, k): eigenvectors 2 .. k+1 as laplacian_eigenvectors; a graph with n <= k has only n - 1 of them and the
+    missing columns are ZERO (Decision 16 item 2: small PROTEINS graphs). Identical to laplacian_eigenvectors when
+    k < n (every SBM graph)."""
+    if k < 1:
+        raise ValueError(f"pe_dim must be >= 1, got {k}")
+    out = np.zeros((node_count, k))
+    available = min(k, node_count - 1)
+    if available >= 1:
+        out[:, :available] = laplacian_eigenvectors(visible_edges, node_count, available)
+    return out
+
+
+def tag_one_hot(node_tags: np.ndarray, tag_count: int) -> np.ndarray:
+    """(n, tag_count) one-hot of integer node tags in 0 .. tag_count - 1 (PROTEINS: 3 secondary-structure tags)."""
+    tags = np.asarray(node_tags, dtype=np.int64)
+    if tag_count < 1 or tags.min(initial=0) < 0 or tags.max(initial=0) >= tag_count:
+        raise ValueError(f"node tags must lie in 0 .. {tag_count - 1}")
+    return np.eye(tag_count)[tags]
+
+
+def node_features(visible_edges: np.ndarray, node_count: int, mode: str, pe_dim: int = 0,
+                  node_tags: np.ndarray | None = None, tag_count: int = 0) -> torch.Tensor:
+    """Node features from the edges the model sees (complete train graph or damaged graph).
+
+    "laplacian_degree_tags" (Decision 16 item 2, option (c)) = [U_k, (degree + 1) / n, one-hot node tag]; the
+    tags are node information from the dataset, not edges (no leakage). Eigenvector columns always come first
+    (the training-only sign / rotation augmentation acts on the first pe_dim columns).
+    """
     if mode == "identity":
         values = np.eye(node_count)
     elif mode == "identity_degree":
         values = identity_degree_features(visible_edges, node_count)
-    elif mode == "laplacian_degree":
+    elif mode in ("laplacian_degree", "laplacian_degree_tags"):
         degree_column = identity_degree_features(visible_edges, node_count)[:, -1:]
-        values = np.concatenate([laplacian_eigenvectors(visible_edges, node_count, pe_dim), degree_column], axis=1)
+        parts = [padded_laplacian_eigenvectors(visible_edges, node_count, pe_dim), degree_column]
+        if mode == "laplacian_degree_tags":
+            if node_tags is None or len(node_tags) != node_count:
+                raise ValueError("laplacian_degree_tags needs one node tag per node")
+            parts.append(tag_one_hot(node_tags, tag_count))
+        values = np.concatenate(parts, axis=1)
     else:
         raise ValueError(f"unknown feature mode {mode!r}")
     return torch.as_tensor(values, dtype=torch.float32).contiguous()

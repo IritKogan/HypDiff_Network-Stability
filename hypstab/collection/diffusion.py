@@ -61,6 +61,45 @@ def community_seed(base_seed: int, k: int, graph_index: int) -> int:
     return int(np.random.SeedSequence([base_seed, k, graph_index]).generate_state(1, dtype=np.uint32)[0])
 
 
+COMMUNITY_RULES = ("fixed", "per_size")
+
+
+def community_count(node_count: int, rule: str, value: int) -> int:
+    """Number of communities k of one graph (Decision 16 item 3).
+
+    "fixed":    k = min(value, n)                          (upstream graph-collection code: value 3)
+    "per_size": k = max(1, floor(n / value + 0.5))          (value = mean nodes per community s; a graph with
+                                                             fewer than ~s nodes is ONE community)
+    Never more communities than nodes, never fewer than 1, so no graph is excluded because of k.
+    """
+    if node_count < 1 or value < 1:
+        raise ValueError("node_count and value must be >= 1")
+    if rule == "fixed":
+        return min(value, node_count)
+    if rule == "per_size":
+        return max(1, int(np.floor(node_count / value + 0.5)))
+    raise ValueError(f"unknown community rule {rule!r}; expected one of {COMMUNITY_RULES}")
+
+
+def pad_stack(tensors: list[Tensor]) -> tuple[Tensor, Tensor]:
+    """Stack (n_i, dim) tensors into (G, n_max, dim) with ZERO rows after each graph's own nodes, and the node
+    mask (G, n_max) (True = a real node). Zero padding = zero x0, zero noise sign (so zero noise), centre at the
+    origin; every place that mixes nodes must also use the mask (attention keys, loss, guidance scale)."""
+    n_max = max(t.shape[0] for t in tensors)
+    out = tensors[0].new_zeros((len(tensors), n_max) + tuple(tensors[0].shape[1:]))
+    mask = torch.zeros((len(tensors), n_max), dtype=torch.bool, device=tensors[0].device)
+    for i, t in enumerate(tensors):
+        out[i, :t.shape[0]] = t
+        mask[i, :t.shape[0]] = True
+    return out, mask
+
+
+def masked_mse(prediction: Tensor, target: Tensor, mask: Tensor) -> Tensor:
+    """Mean squared error over REAL nodes only (mask (G, n)); fake nodes add nothing."""
+    weight = mask.unsqueeze(-1).to(prediction.dtype)
+    return ((prediction - target) ** 2 * weight).sum() / (weight.sum() * prediction.shape[-1])
+
+
 @torch.no_grad()
 def graph_latent(embeddings: Tensor, graph_index: int, k: int, config: CollectionConfig) -> GraphLatent:
     com, c = config.community, config.geometry.curvature
@@ -109,7 +148,9 @@ class MLPDenoiser(nn.Module):
         self.layers = nn.ModuleList(nn.Linear(a, b) for a, b in zip(widths, widths[1:]))
         self.output = nn.Linear(widths[-1], dim)
 
-    def forward(self, x_t: Tensor, t_normalized: Tensor, adjacency: Tensor | None = None) -> Tensor:
+    def forward(self, x_t: Tensor, t_normalized: Tensor, adjacency: Tensor | None = None,
+                mask: Tensor | None = None) -> Tensor:
+        # every node alone: a fake node cannot influence a real one, so the mask is not needed
         h = F.gelu(self.input(x_t) + self.time(t_normalized))
         for layer in self.layers:
             h = F.gelu(layer(h))
@@ -136,7 +177,9 @@ class GCNDenoiser(nn.Module):
         self.skips = nn.ModuleList(nn.Identity() if a == b else nn.Linear(a, b, bias=False) for a, b in pairs)
         self.output = nn.Linear(widths[-1], dim)
 
-    def forward(self, x_t: Tensor, t_normalized: Tensor, adjacency: Tensor | None = None) -> Tensor:
+    def forward(self, x_t: Tensor, t_normalized: Tensor, adjacency: Tensor | None = None,
+                mask: Tensor | None = None) -> Tensor:
+        # fake nodes have no edges (self-loop only), so they never reach a real node; mask not needed
         if adjacency is None:
             raise ValueError("the gcn denoiser needs the visible graph's adjacency")
         graphs, nodes, _ = x_t.shape
@@ -160,8 +203,11 @@ class AttentionDenoiser(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.output = nn.Linear(width, dim)
 
-    def forward(self, x_t: Tensor, t_normalized: Tensor, adjacency: Tensor | None = None) -> Tensor:
-        return self.output(self.encoder(self.input(x_t) + self.time(t_normalized)))
+    def forward(self, x_t: Tensor, t_normalized: Tensor, adjacency: Tensor | None = None,
+                mask: Tensor | None = None) -> Tensor:
+        """``mask`` (G, n) True = real node: fake (padding) nodes are never attended to (key padding mask)."""
+        padding = None if mask is None or bool(mask.all()) else ~mask
+        return self.output(self.encoder(self.input(x_t) + self.time(t_normalized), src_key_padding_mask=padding))
 
 
 def build_denoiser(architecture: str, dim: int, config: CollectionConfig, attention_layers: int) -> nn.Module:
@@ -207,18 +253,36 @@ class DenoiserResult:
 
 def train_generative_denoiser(latents: list[GraphLatent], edge_lists: list[np.ndarray], architecture: str,
                               config: CollectionConfig, device: torch.device, attention_layers: int = 0,
-                              epochs: int | None = None, log_every: int = 0) -> DenoiserResult:
-    """Generative x0-prediction training on the COMPLETE train graphs (paper Eq. 8)."""
+                              epochs: int | None = None, log_every: int = 0,
+                              community_tag: int | None = None) -> DenoiserResult:
+    """Generative x0-prediction training on the COMPLETE train graphs (paper Eq. 8).
+
+    Graphs of different sizes (PROTEINS) are zero-padded to the largest one (pad_stack); the loss counts real
+    nodes only and the attention never attends to a fake node. With equal sizes (SBM) nothing is padded and the
+    computation is the same as before. ``community_tag`` replaces k in the seeds when k differs between graphs
+    (rule "per_size": pass the nodes-per-community value); None = all graphs must share one k (SBM).
+    """
     den = config.denoiser
-    k = latents[0].k
+    if community_tag is None:
+        ks = {lat.k for lat in latents}
+        if len(ks) != 1:
+            raise ValueError("graphs have different k: pass community_tag")
+        k = latents[0].k
+    else:
+        k = community_tag
     code = ARCHITECTURE_CODES[architecture]
     torch.manual_seed(int(np.random.SeedSequence([den.seed, code, k, attention_layers]).generate_state(1)[0]))
     t_rng = np.random.default_rng([den.seed, T_STREAM, code, k, attention_layers])
     noise = torch.Generator(device=device).manual_seed(
         int(np.random.SeedSequence([den.seed, NOISE_STREAM, code, k, attention_layers]).generate_state(1)[0]))
 
-    x0 = torch.stack([lat.x0 for lat in latents]).to(device)
-    signs = torch.stack([lat.signs for lat in latents]).to(device)
+    if len({lat.x0.shape[0] for lat in latents}) == 1:
+        x0 = torch.stack([lat.x0 for lat in latents]).to(device)
+        signs = torch.stack([lat.signs for lat in latents]).to(device)
+        mask = None
+    else:
+        x0, mask = pad_stack([lat.x0.to(device) for lat in latents])
+        signs, _ = pad_stack([lat.signs.to(device) for lat in latents])
     graphs, nodes, dim = x0.shape
     adjacency = block_adjacency(edge_lists, nodes, device) if architecture == "gcn" else None
     schedule = schedule_of(config)
@@ -233,7 +297,10 @@ def train_generative_denoiser(latents: list[GraphLatent], edge_lists: list[np.nd
         a, s = coefficients(schedule, t, x0.dtype)
         x_t = a * x0 + s * folded_noise(signs, noise, config.diffusion.angular_noise)
         optimizer.zero_grad()
-        loss = F.mse_loss(model(x_t, t.to(x0.dtype) / schedule.timesteps, adjacency), x0)
+        if mask is None:
+            loss = F.mse_loss(model(x_t, t.to(x0.dtype) / schedule.timesteps, adjacency), x0)
+        else:
+            loss = masked_mse(model(x_t, t.to(x0.dtype) / schedule.timesteps, adjacency, mask), x0, mask)
         bad = not torch.isfinite(loss)
         if not bad:
             loss.backward()
@@ -249,6 +316,7 @@ def train_generative_denoiser(latents: list[GraphLatent], edge_lists: list[np.nd
         if log_every and epoch % log_every == 0:
             print(f"[denoiser {architecture} k={k}] epoch {epoch} loss {losses[-1]:.4f}", flush=True)
     model.eval()
-    history = {"architecture": architecture, "k": k, "attention_layers": attention_layers, "train_loss": losses,
+    history = {"architecture": architecture, "k": k, "community_tag": community_tag,
+               "k_per_graph": [lat.k for lat in latents], "attention_layers": attention_layers, "train_loss": losses,
                "skipped_epochs": skipped, "graphs": [lat.graph_index for lat in latents]}
     return DenoiserResult(model=model, history=history)

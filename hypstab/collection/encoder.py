@@ -57,11 +57,16 @@ class GraphBatch:
 
 
 def build_batch(graphs: list[CollectionGraph], visible_edges: list[np.ndarray], feature_mode: str,
-                adjacency_norm: str, device: torch.device, pe_dim: int = 0) -> GraphBatch:
-    """Block-diagonal batch; features and adjacency come ONLY from ``visible_edges`` (one array per graph)."""
+                adjacency_norm: str, device: torch.device, pe_dim: int = 0, tag_count: int = 0) -> GraphBatch:
+    """Block-diagonal batch; features and adjacency come ONLY from ``visible_edges`` (one array per graph).
+
+    Graphs may have different node counts (PROTEINS): the block-diagonal form needs no padding, so no fake node
+    ever enters the encoder. Node tags (feature mode "laplacian_degree_tags") are read from ``graph.node_tags``.
+    """
     sizes = np.array([g.node_count for g in graphs], dtype=np.int64)
     offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
-    features = torch.cat([node_features(e, g.node_count, feature_mode, pe_dim)
+    features = torch.cat([node_features(e, g.node_count, feature_mode, pe_dim,
+                                        getattr(g, "node_tags", None), tag_count)
                           for g, e in zip(graphs, visible_edges)])
     edges = np.concatenate([np.asarray(e, dtype=np.int64).reshape(-1, 2) + offsets[i]
                             for i, e in enumerate(visible_edges)])
@@ -121,14 +126,17 @@ def train_collection_encoder(train_graphs: list[CollectionGraph], validation_gra
     negative_rng = np.random.default_rng([enc.seed, NEGATIVE_STREAM])
     sign_rng = np.random.default_rng([enc.seed, SIGN_STREAM])
     pe_dim = config.features.pe_dim
-    augment = config.features.pe_augment if feature_mode == "laplacian_degree" else "none"
+    augment = (config.features.pe_augment
+               if feature_mode in ("laplacian_degree", "laplacian_degree_tags") else "none")
 
+    tags = config.features.tag_count
     train = build_batch(train_graphs, [g.edges for g in train_graphs], feature_mode, enc.adjacency_norm, device,
-                        pe_dim)
+                        pe_dim, tags)
     train_pos = torch.as_tensor(np.concatenate([train.global_pairs(i, g.edges) for i, g in enumerate(train_graphs)]),
                                 device=device)
     tasks = [validation_task(g, config.encoder_validation.hidden_fraction, enc.seed) for g in validation_graphs]
-    val = build_batch(validation_graphs, [t[0] for t in tasks], feature_mode, enc.adjacency_norm, device, pe_dim)
+    val = build_batch(validation_graphs, [t[0] for t in tasks], feature_mode, enc.adjacency_norm, device, pe_dim,
+                      tags)
     val_pos = torch.as_tensor(np.concatenate([val.global_pairs(i, t[1]) for i, t in enumerate(tasks)]), device=device)
     val_neg = torch.as_tensor(np.concatenate([val.global_pairs(i, t[2]) for i, t in enumerate(tasks)]), device=device)
     forbidden = [pair_keys(g.edges, g.node_count) for g in train_graphs]
@@ -195,7 +203,7 @@ def encode_graphs(model: HyperbolicAutoencoder, graphs: list[CollectionGraph], v
                   config: CollectionConfig, device: torch.device) -> list[Tensor]:
     """Ball embeddings (n, dim) of every graph, from its visible edges only (complete or damaged graph)."""
     batch = build_batch(graphs, visible_edges, config.features.mode, config.encoder.adjacency_norm, device,
-                        config.features.pe_dim)
+                        config.features.pe_dim, config.features.tag_count)
     embeddings = model.encode(batch.features, batch.adjacency)
     return [embeddings[batch.node_slice(i)] for i in range(len(graphs))]
 

@@ -36,7 +36,8 @@ from hypstab.config import (
 
 # identity_degree: upstream graph-level [I_n, (deg + 1) / n]; laplacian_degree (students 2026-11-30): [U_k, (deg + 1) / n]
 # with U_k = the k = pe_dim eigenvectors of the normalised Laplacian after the trivial one (Dwivedi et al. 2020)
-FEATURE_MODES = ("identity", "identity_degree", "laplacian_degree")
+# laplacian_degree_tags (Decision 16 item 2, option (c)): laplacian_degree + one-hot node tag (PROTEINS)
+FEATURE_MODES = ("identity", "identity_degree", "laplacian_degree", "laplacian_degree_tags")
 PE_AUGMENTS = ("none", "sign", "rotation")              # training-only augmentation of the eigenvector columns
 ARCHITECTURES = ("attention", "mlp", "gcn")             # students 2026-11-30 evening
 ADD_RULES = ("top_m",)                                  # add exactly m = number of removed edges
@@ -95,12 +96,17 @@ class FeaturesSection:
     mode: str
     pe_dim: int
     pe_augment: str
+    tag_count: int           # number of node-tag values (PROTEINS 3); 0 = the dataset has no node tags
 
     def validate(self) -> None:
         _choice("features.mode", self.mode, FEATURE_MODES)
         if self.pe_dim < 1:
             raise ConfigError(f"features.pe_dim must be >= 1, got {self.pe_dim}")
         _choice("features.pe_augment", self.pe_augment, PE_AUGMENTS)
+        if self.tag_count < 0:
+            raise ConfigError(f"features.tag_count must be >= 0, got {self.tag_count}")
+        if self.mode == "laplacian_degree_tags" and self.tag_count < 1:
+            raise ConfigError("features.mode laplacian_degree_tags needs features.tag_count >= 1")
 
 
 @dataclass(frozen=True)
