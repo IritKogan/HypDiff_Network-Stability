@@ -36,6 +36,8 @@ import numpy as np
 from hypstab.collection.config import (
     CollectionDenoiserSection,
     CollectionDiffusionSection,
+    PerturbationSection,
+    RepairSection,
     EncoderValidationSection,
     FeaturesSection,
     GraphSplitSection,
@@ -129,6 +131,34 @@ class ProteinsCommunitySection:
 
 
 @dataclass(frozen=True)
+class ProteinsSelectionSection:
+    """Validation selection (Decision 16 items 5-6; students 2026-12-02)."""
+    validation_graphs: int           # first n validation graphs (all 103)
+    series: int                      # damage series per validation graph
+    damage_fraction: float           # the single damage level (30%)
+    reconstructions: int             # repairs per damaged graph (K)
+    graphs_per_batch: int            # damaged graphs repaired together (memory); same batches for every method
+    excess_similarity_max: float     # diversity threshold on the mean EXCESS similarity (0 = random, 1 = identical)
+    frequency_bins: tuple[int, ...]  # left edges of the "added in how many repairs" bins
+    realism_repairs_per_graph: int   # repairs per damaged graph used for MMD (from the first)
+
+    def validate(self) -> None:
+        for name in ("validation_graphs", "series", "reconstructions", "graphs_per_batch",
+                     "realism_repairs_per_graph"):
+            if getattr(self, name) < 1:
+                raise ConfigError(f"selection.{name} must be >= 1, got {getattr(self, name)}")
+        if self.realism_repairs_per_graph > self.reconstructions:
+            raise ConfigError("selection.realism_repairs_per_graph must be <= selection.reconstructions")
+        if not 0 < self.damage_fraction < 1:
+            raise ConfigError(f"selection.damage_fraction must be in (0, 1), got {self.damage_fraction}")
+        if not 0 < self.excess_similarity_max <= 1:
+            raise ConfigError("selection.excess_similarity_max must be in (0, 1]")
+        bins = list(self.frequency_bins)
+        if not bins or bins[0] != 0 or bins != sorted(set(bins)) or bins[-1] > self.reconstructions:
+            raise ConfigError("selection.frequency_bins must start at 0, increase, and stay <= reconstructions")
+
+
+@dataclass(frozen=True)
 class DenoiserBatchingSection:
     """Computation only (the loss and the one-step-per-epoch rule are unchanged): graphs sorted by size and cut
     into size_buckets groups, each padded only to its own largest graph (diffusion.train_generative_denoiser)."""
@@ -172,6 +202,9 @@ class ProteinsConfig:
     diffusion: CollectionDiffusionSection
     denoiser: CollectionDenoiserSection
     denoiser_batching: DenoiserBatchingSection
+    perturbation: PerturbationSection
+    repair: RepairSection
+    selection: ProteinsSelectionSection
 
     def validate(self) -> None:
         for f in fields(self):
@@ -184,6 +217,12 @@ class ProteinsConfig:
             raise ConfigError("encoder.edge_drop_mode must be 'none' (Decision 15 / 16 item 8)")
         if "laplacian_degree_tags" in self.encoder_sweep.feature_modes and self.features.tag_count < 1:
             raise ConfigError("encoder_sweep uses node tags: features.tag_count must be >= 1")
+        if self.selection.validation_graphs > self.split.validation_graphs:
+            raise ConfigError("selection.validation_graphs exceeds split.validation_graphs")
+        if self.selection.damage_fraction not in self.perturbation.damage_fractions:
+            raise ConfigError("selection.damage_fraction must be one of perturbation.damage_fractions")
+        if any(t >= self.diffusion.timesteps for t in self.repair.t_star_candidates):
+            raise ConfigError("repair.t_star_candidates must be < diffusion.timesteps")
         if "gcn" in self.denoiser.architectures:
             raise ConfigError("denoiser.architectures: gcn is not used on PROTEINS (Decision 16 item 4)")
         from hypstab.diffusion.schedule import DiffusionSchedule

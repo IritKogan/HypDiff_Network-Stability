@@ -11,6 +11,10 @@ For one damaged graph (n nodes, visible edges O, m removed edges, K repairs from
 - score_auc = the same AUC for the candidates' score averaged over the K repairs (the DIRECT ranking: Fermi-Dirac
   logit, common neighbours, ...);
 - diversity = mean Jaccard similarity between the added sets of every pair of repairs (1 = all identical);
+- excess_similarity = (diversity - J_random) / (1 - J_random), J_random = the EXACT expected Jaccard of two random
+  repairs (two independent uniform m-subsets of the C candidates; overlap ~ hypergeometric): 0 = as diverse as
+  random, 1 = all repairs identical. Small graphs have a high J_random, so the raw Jaccard would mislead
+  (students 2026-12-02; threshold selection.excess_similarity_max);
 - frequency bins (left edges ``bins``, in repairs): pairs and how many of them are removed edges.
 Pooled over graphs: means of the per-graph values (every graph counts once) and summed bins.
 
@@ -23,11 +27,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.stats import hypergeom
 
 from hypstab.collection.noise_start import pair_counts
 from hypstab.collection.realism import added_jaccard_diversity, adjacency_from_keys, realism
 from hypstab.data.split import pair_keys
 from hypstab.metrics import roc_auc
+
+
+def random_jaccard(candidates: int, m: int) -> float:
+    """Exact E[|A n B| / |A u B|] for two independent uniform m-subsets A, B of C candidates."""
+    if not 1 <= m <= candidates:
+        raise ValueError("need 1 <= m <= candidates")
+    overlap = np.arange(max(0, 2 * m - candidates), m + 1)
+    weights = hypergeom(candidates, m, m).pmf(overlap)
+    return float(np.sum(weights * overlap / (2 * m - overlap)))
+
+
+def excess_similarity(jaccard: float, candidates: int, m: int) -> float:
+    base = random_jaccard(candidates, m)
+    if base >= 1.0:
+        raise ValueError("every candidate is removed: random repairs are identical, nothing to compare")
+    return (jaccard - base) / (1.0 - base)
 
 
 @dataclass(frozen=True)
@@ -40,6 +61,7 @@ class GraphMeasures:
     frequency_auc: float
     score_auc: float
     diversity: float
+    excess_similarity: float
     bin_pairs: np.ndarray        # (bins,)
     bin_removed: np.ndarray      # (bins,)
 
@@ -56,12 +78,13 @@ def graph_measures(node_count: int, removed_edges: np.ndarray, added: np.ndarray
     edges = list(bins) + [np.inf]
     which = np.searchsorted(edges, counts, side="right") - 1
     m, c = len(removed_keys), len(candidate_keys)
+    diversity = added_jaccard_diversity(added) if len(added) > 1 else 1.0
     return GraphMeasures(
         node_count=node_count, removed=m, candidates=c,
         return_rate=float(hits.mean()), random_reference=m / c,
         frequency_auc=roc_auc(counts[is_removed].astype(float), counts[~is_removed].astype(float)),
         score_auc=roc_auc(mean_score[is_removed], mean_score[~is_removed]),
-        diversity=added_jaccard_diversity(added),
+        diversity=diversity, excess_similarity=excess_similarity(diversity, c, m),
         bin_pairs=np.bincount(which, minlength=len(bins)),
         bin_removed=np.bincount(which[is_removed], minlength=len(bins)),
     )
@@ -81,6 +104,7 @@ def pool_measures(measures: list[GraphMeasures], bins: tuple[int, ...]) -> dict:
         "return_rate": mean("return_rate"), "random_reference": mean("random_reference"),
         "return_minus_random": float(np.mean([x.return_rate - x.random_reference for x in measures])),
         "frequency_auc": mean("frequency_auc"), "score_auc": mean("score_auc"), "diversity": mean("diversity"),
+        "excess_similarity": mean("excess_similarity"),
         "frequency_bins": {lab: {"pairs": int(p), "share_original": (float(r) / p if p else None)}
                            for lab, p, r in zip(labels, pairs, removed)},
     }

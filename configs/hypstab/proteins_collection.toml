@@ -127,3 +127,33 @@ nonfinite_max_skips = 50                 # Decision 4
 # groups of equal count), each padded only to its own largest graph; gradients are summed into ONE step per epoch and
 # the loss is the same masked MSE (tested). Without groups every graph is padded to 99 nodes (median 24): ~3x waste.
 size_buckets = 8                         # [NO SOURCE] computation setting, does not change what is learned
+
+[perturbation]
+# Cumulative damage from ALL edges of a graph (graph-level split: validation / test graphs never seen in training).
+seed = 20261207
+damage_fractions = [0.30]                # [students] first scope (Decision 16 item 7); 0.10 / 0.20 later (nested)
+attacks = ["random"]                     # [students] first scope; targeted_weighted later (own stream)
+series = 50                              # [students] N <= 50 per test graph; fixed after the run-time measurement
+
+[repair]
+seed = 20261208
+reconstructions = 100                    # [students / advisor] K
+t_star_candidates = [100, 250, 500, 750, 999]    # [students, as SBM] all reverse steps t* -> 0 (no striding)
+guidance_candidates = [0.0, 0.001, 0.01, 0.1]   # [as SBM; NO SOURCE] normalised known-edge guidance; stage B only
+add_rule = "top_m"                       # [students] add exactly m = number of removed edges
+
+[selection]
+# Validation selection (Decision 16 items 5-6). Stage A: guidance 0, every community setting x architecture x t* x
+# clip + baselines; stage B: guidance candidates on the best stage-A settings. Rule: realism not worse than noise
+# without network (guidance_only, same community / t* / guidance / clip) on all three MMDs; excess similarity <=
+# excess_similarity_max; among those, the highest frequency_auc. Deterministic baselines: their direct score_auc.
+validation_graphs = 103                  # [students 2026-12-02] all validation graphs
+series = 1                               # [NO SOURCE] one damaged graph per validation graph (as SBM)
+damage_fraction = 0.30                   # [students] same condition as the test run
+reconstructions = 100                    # [students 2026-12-02] counts 0..100 (10 would give only 11 values)
+graphs_per_batch = 8                     # [NO SOURCE] memory: 8 x 100 = 800 chains per batch (6 GB GPU)
+excess_similarity_max = 0.6              # [students 2026-12-02; NO SOURCE] halfway between SBM diffusion 0.30-0.39
+                                         # and near-identical repairs 0.81
+frequency_bins = [0, 1, 10, 50, 90]      # [as pilot 2; NO SOURCE] 0 | 1-9 | 10-49 | 50-89 | 90+ of 100 repairs
+realism_repairs_per_graph = 1            # [NO SOURCE] MMD on the first repair of each damaged graph (103 vs 103
+                                         # complete graphs); all 100 x 103 would be slow and add little
