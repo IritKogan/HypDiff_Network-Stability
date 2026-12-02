@@ -1,0 +1,30 @@
+# hypstab - PROTEINS COLLECTION (Decision 16). Module 1 = data + size filter + graph-level split only;
+# later modules add their sections (features, encoder, community, diffusion, denoiser, repair, selection).
+# Every key is required (no hidden defaults); unknown keys are rejected; the resolved file is saved with every run.
+# Source tags: [paper] Fu et al. 2024 (incl. appendices), [upstream] RingBDStack/HypDiff 1620e3c,
+# [students] decided by the students, [NO SOURCE] = no source, stated.
+
+[run]
+name = "proteins_data"
+output_root = "artifacts/hypstab_runs"
+device = "cpu"                           # module 1 needs no GPU
+seed = 20261202
+
+[data]
+# [upstream] data.py loads PROTEINS with dgl.data.GINDataset(name='PROTEINS', self_loop=False); DGL's GINDataset
+# downloads this archive of the GIN repository (Xu et al. 2019). We read the same text file without DGL.
+source_url = "https://raw.githubusercontent.com/weihua916/powerful-gnns/master/dataset.zip"
+archive_sha256 = "644254dd26f66ad41f47f55aed2d31c20e8884c63629e6bf605e0f82aad76e99"   # measured 2026-12-02
+archive_member = "dataset/PROTEINS/PROTEINS.txt"
+cache_dir = "artifacts/datasets"         # downloaded once, git-ignored
+max_nodes_exclusive = 100                # [upstream] keeps adjacency_matrix().shape[0] < 100; [students 2026-12-01]
+                                         # choice for the FIRST experiment, not a permanent limit of the model
+expected_total_graphs = 1113             # [paper] Table C.2 (unfiltered set)
+expected_kept_graphs = 1045              # measured 2026-12-02 on this file (68 graphs with >= 100 nodes excluded)
+
+[split]
+# Split over GRAPHS (positions in the kept list); validation / test graphs are never seen in training.
+seed = 20261203
+train_graphs = 836                       # [students 2026-12-01] 80 / 10 / 10 (upstream 80 / 20 without validation)
+validation_graphs = 104
+test_graphs = 105
