@@ -217,8 +217,25 @@ def test_bootstrap_multiplicities_reproducible():
 def test_duplicate_damage_and_size_groups():
     sets = {0: {1: np.array([1, 2]), 2: np.array([1, 2]), 3: np.array([3])}, 1: {1: np.array([1]), 2: np.array([2])}}
     assert cf.duplicate_damage(sets) == {"graphs_with_duplicates": 1, "duplicate_series": 1, "graphs": 2}
-    group, names = cf.size_groups(np.array([5, 10, 20, 30, 40, 90]))
+    group, names, info = cf.size_groups(np.array([5, 10, 20, 30, 40, 90]))
     assert group.tolist() == [0, 0, 1, 1, 2, 2] and len(names) == 3
+    assert sum(info["graphs"].values()) == 6 and len(info["cuts"]) == 2
+    # ties at a cut point go to the LOWER group, equal sizes always share a group
+    group, _, info = cf.size_groups(np.array([10, 10, 10, 20, 20, 30]))
+    assert info["cuts"] == [10.0, 20.0]                   # both cut points fall on tied sizes
+    assert group.tolist() == [0, 0, 0, 1, 1, 2]
+
+
+def test_within_statistics_graph_mask_and_empty_resamples():
+    within = {"per_graph": {"a": np.array([0.9, 0.5, np.nan, 0.7]), "b": np.array([0.5, 0.5, np.nan, 0.5])}}
+    m = cf.bootstrap_multiplicities(4, 200, 2)
+    full = cf.within_statistics(within, m, {"d": ("a", "b")}, 0.95)
+    assert full["graphs"] == 3 and full["contrasts"]["d"]["estimate"] == pytest.approx((0.4 + 0 + 0.2) / 3)
+    sub = cf.within_statistics(within, m, {"d": ("a", "b")}, 0.95, graph_mask=np.array([True, False, True, False]))
+    assert sub["graphs"] == 1 and sub["contrasts"]["d"]["estimate"] == pytest.approx(0.4)
+    # resamples that miss graph 0 cannot be computed: skipped and counted, never silently zero
+    assert sub["contrasts"]["d"]["skipped_resamples"] == int(np.sum(m[:, 0] == 0)) > 0
+    assert sub["contrasts"]["d"]["low"] == pytest.approx(0.4)
 
 
 # --------------------------------------------------------------------------- new damage series
@@ -300,5 +317,13 @@ def test_confirm_script_on_smoke_models(tmp_path):
     assert 0 <= main["within"]["auc"]["reference_score"] <= 1
     assert isinstance(summary["decision"]["question_2_primary"]["network_contributes"], bool)
     assert summary["damage_duplicates"]["new_series_only"]["graphs"] == 6
+    cov = main["within"]["coverage"]
+    assert cov["usable_damaged_graphs"] + cov["excluded_damaged_graphs"] == cov["damaged_graphs"] == 12
+    assert sum(cov["graphs_by_usable_damaged"].values()) == 6
+    assert sum(v["damaged_graphs"] for v in cov["by_size"].values()) == 12
+    assert sum(summary["size_groups"]["graphs"].values()) == 6
+    assert main["within_all_usable"]["graphs"] == cov["graphs_by_usable_damaged"]["2"]
+    assert len(main["within_by_size"]) == 3
+    assert "NOTE pooled strata" in (out / "confirmation_report.txt").read_text()
     for m in summary["measures"].values():
         assert 0 <= m["return_rate"] <= 1 and m["mmd_degree"] >= 0

@@ -275,22 +275,34 @@ def bootstrap_multiplicities(graph_count: int, resamples: int, seed: int) -> np.
 
 
 def interval(estimate: float, samples: np.ndarray, confidence: float) -> dict:
+    """Percentile interval; resamples that could not be computed (NaN) are dropped and counted."""
     alpha = 1.0 - confidence
-    low, high = np.quantile(samples, [alpha / 2, 1 - alpha / 2])
-    return {"estimate": float(estimate), "low": float(low), "high": float(high), "positive": bool(low > 0)}
+    valid = samples[~np.isnan(samples)]
+    if len(valid) == 0:
+        return {"estimate": float(estimate), "low": np.nan, "high": np.nan, "positive": False,
+                "skipped_resamples": int(len(samples))}
+    low, high = np.quantile(valid, [alpha / 2, 1 - alpha / 2])
+    return {"estimate": float(estimate), "low": float(low), "high": float(high), "positive": bool(low > 0),
+            "skipped_resamples": int(len(samples) - len(valid))}
 
 
 def within_statistics(within: dict, multiplicities: np.ndarray, contrasts: dict[str, tuple[str, str]],
-                      confidence: float) -> dict:
-    """Mean over usable graphs (weighted by bootstrap multiplicity) of each score and each contrast a - b."""
+                      confidence: float, graph_mask: np.ndarray | None = None) -> dict:
+    """Mean over usable graphs (weighted by bootstrap multiplicity) of each score and each contrast a - b.
+    ``graph_mask`` restricts to a subset of graphs (e.g. graphs whose damaged graphs were all usable); a bootstrap
+    resample that draws none of them is skipped and counted."""
     values = within["per_graph"]
     usable = ~np.isnan(next(iter(values.values())))
+    if graph_mask is not None:
+        usable = usable & np.asarray(graph_mask, dtype=bool)
 
     def mean(v, m):
-        return float(np.sum(m[usable] * v[usable]) / np.sum(m[usable]))
+        total = np.sum(m[usable])
+        return float(np.sum(m[usable] * v[usable]) / total) if total > 0 else np.nan
 
     ones = np.ones(len(usable))
-    out = {"auc": {name: mean(v, ones) for name, v in values.items()}, "contrasts": {}}
+    out = {"graphs": int(usable.sum()), "auc": {name: mean(v, ones) for name, v in values.items()},
+           "contrasts": {}}
     for label, (a, b) in contrasts.items():
         diff = values[a] - values[b]
         samples = np.array([mean(diff, m) for m in multiplicities])
@@ -312,12 +324,18 @@ def pooled_statistics(pooled: dict, multiplicities: np.ndarray, contrasts: dict[
 # --------------------------------------------------------------------------- other reported measures
 
 
-def size_groups(node_counts: np.ndarray) -> tuple[np.ndarray, list[str]]:
-    """Tertiles of the graphs' node counts (no fixed cut points): small / medium / large."""
+def size_groups(node_counts: np.ndarray) -> tuple[np.ndarray, list[str], dict]:
+    """Tertiles of the graphs' node counts (students 2026-12-03: no fixed cut points): small / medium / large.
+    Tie rule: a graph whose node count EQUALS a cut point goes to the LOWER group (small <= cut 1 < medium <= cut 2
+    < large), so equal sizes always share a group. Returns (group per graph, names, info with the cuts and counts)."""
+    node_counts = np.asarray(node_counts)
     cuts = np.quantile(node_counts, [1 / 3, 2 / 3])
-    group = np.searchsorted(cuts, node_counts, side="right")
-    names = [f"small (<= {cuts[0]:g} nodes)", f"medium", f"large (> {cuts[1]:g} nodes)"]
-    return group, names
+    group = np.searchsorted(cuts, node_counts, side="left")
+    names = [f"small (<= {cuts[0]:g} nodes)", f"medium ({cuts[0]:g} < n <= {cuts[1]:g})",
+             f"large (> {cuts[1]:g} nodes)"]
+    info = {"cuts": [float(c) for c in cuts], "tie_rule": "a size equal to a cut goes to the lower group",
+            "graphs": {name: int(np.sum(group == i)) for i, name in enumerate(names)}}
+    return group, names, info
 
 
 def setting_measures(data: SavedRepairs, realism_repairs: int) -> dict:

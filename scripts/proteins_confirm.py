@@ -149,7 +149,7 @@ def analyse(directory: Path) -> dict:
 
     graphs = np.unique(ref.graph_index)
     node_of_graph = np.array([ref.node_count[ref.graph_index == g][0] for g in graphs])
-    group, group_names = cf.size_groups(node_of_graph)
+    group, group_names, group_info = cf.size_groups(node_of_graph)
     group_of_damaged = group[np.searchsorted(graphs, ref.graph_index)]
     multiplicities = cf.bootstrap_multiplicities(len(graphs), conf.bootstrap, conf.bootstrap_seed)
     removed_per_damaged = ref.removed_count
@@ -160,17 +160,35 @@ def analyse(directory: Path) -> dict:
                 for i, name in enumerate(group_names)}
 
     results = {}
+    series_count = len(conf.series_ids)
     for n_strata, role in ((conf.strata, "main"), (conf.sensitivity_strata, "sensitivity")):
         within = cf.within_graph_auc(ref, ref.mean_score, scores, n_strata)
         pooled = cf.pooled_matrices(ref, ref.mean_score, scores, n_strata)
-        usable_graphs = ~np.isnan(next(iter(within["per_graph"].values())))
+        usable = within["usable_damaged"]
+        usable_per_graph = np.array([int(usable[ref.graph_index == g].sum()) for g in graphs])
+        all_usable = usable_per_graph == series_count
+        coverage = {
+            "damaged_graphs": len(ref), "usable_damaged_graphs": int(usable.sum()),
+            "excluded_damaged_graphs": int((~usable).sum()),
+            "graphs": len(graphs), "graphs_included": int((usable_per_graph > 0).sum()),
+            "graphs_by_usable_damaged": {str(k): int(np.sum(usable_per_graph == k)) for k in range(series_count + 1)},
+            "by_size": {name: {"graphs": int(np.sum(group == i)),
+                               "damaged_graphs": int(np.sum(group_of_damaged == i)),
+                               "usable_damaged_graphs": int(usable[group_of_damaged == i].sum()),
+                               "graphs_with_all_usable": int(np.sum(all_usable & (group == i))),
+                               **lost_by_group(within["lost_removed"])[name]}
+                        for i, name in enumerate(group_names)},
+        }
         results[f"strata_{n_strata}"] = {
             "role": role,
             "within": {**cf.within_statistics(within, multiplicities, contrasts, conf.confidence),
-                       "coverage": {"damaged_graphs": len(ref), "usable_damaged_graphs": int(within["usable_damaged"]
-                                                                                            .sum()),
-                                    "graphs": len(graphs), "usable_graphs": int(usable_graphs.sum()),
-                                    "by_size": lost_by_group(within["lost_removed"])}},
+                       "coverage": coverage},
+            # reported only: the same within-graph analysis on graphs whose damaged graphs were ALL usable
+            "within_all_usable": cf.within_statistics(within, multiplicities, contrasts, conf.confidence,
+                                                      graph_mask=all_usable),
+            "within_by_size": {name: cf.within_statistics(within, multiplicities, contrasts, conf.confidence,
+                                                          graph_mask=group == i)
+                               for i, name in enumerate(group_names)},
             "pooled": {**cf.pooled_statistics(pooled, multiplicities, contrasts, conf.confidence),
                        "coverage": {"by_size": lost_by_group(pooled["lost_removed"])}},
         }
@@ -199,7 +217,7 @@ def analyse(directory: Path) -> dict:
                                           for view in ("within", "pooled") for n in noisy}
     dup_path = directory / "damage_duplicates.json"
     summary = {"config": {k: (list(v) if isinstance(v, tuple) else v) for k, v in vars(conf).items()},
-               "size_groups": group_names, "decision": decision, "measures": measures, "results": results,
+               "size_groups": group_info, "decision": decision, "measures": measures, "results": results,
                "damage_duplicates": json.loads(dup_path.read_text()) if dup_path.exists() else None}
     (directory / "confirmation_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (directory / "confirmation_report.txt").write_text(report(summary), encoding="utf-8")
@@ -221,11 +239,22 @@ def report(summary: dict) -> str:
     lines.append(f"Q1 consistency {d['question_1_consistency']}")
     for key, block in summary["results"].items():
         lines += ["", f"== {key} ({block['role']})"]
-        for view in ("within", "pooled"):
-            lines.append(f"  {view}: AUC " + ", ".join(f"{k} {v:.4f}" for k, v in block[view]["auc"].items()))
-            for label, c in block[view]["contrasts"].items():
-                lines.append(f"    {label}: {c['estimate']:+.4f} [{c['low']:+.4f}, {c['high']:+.4f}]")
-            lines.append(f"    coverage {json.dumps(block[view]['coverage'])}")
+        views = [("within", block["within"]), ("pooled", block["pooled"]),
+                 ("within, graphs with ALL damaged graphs usable (reported only)", block["within_all_usable"])]
+        views += [(f"within, {name} (reported only)", v) for name, v in block["within_by_size"].items()]
+        for view, stats in views:
+            graphs = f" ({stats['graphs']} graphs)" if "graphs" in stats else ""
+            lines.append(f"  {view}{graphs}: AUC " + ", ".join(f"{k} {v:.4f}" for k, v in stats["auc"].items()))
+            for label, c in stats["contrasts"].items():
+                lines.append(f"    {label}: {c['estimate']:+.4f} [{c['low']:+.4f}, {c['high']:+.4f}]"
+                             + (f" ({c['skipped_resamples']} resamples skipped)" if c["skipped_resamples"] else ""))
+            if "coverage" in stats:
+                lines.append(f"    coverage {json.dumps(stats['coverage'])}")
+    lines += ["", "NOTE pooled strata: the strata boundaries are quantiles over ALL candidate pairs WITHOUT weights, so",
+              "graphs with many candidate pairs (large graphs) influence where the boundaries fall more than small",
+              "ones; equal graph weights enter only the AUC. The pooled view is a consistency check; boundaries with",
+              "equal graph weights were NOT computed (possible later check).",
+              f"size groups: {json.dumps(summary['size_groups'])}"]
     lines += ["", "== measures (graph means; MMD on the first repair of each damaged graph)"]
     for name, m in summary["measures"].items():
         lines.append(f"  {name}: " + ", ".join(f"{k} {v:.4f}" for k, v in m.items()))
