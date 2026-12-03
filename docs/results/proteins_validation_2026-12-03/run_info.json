@@ -1,0 +1,21 @@
+{
+  "started_utc": "2026-12-03T15:54:00+00:00",
+  "git": {
+    "commit": "a3bf79a60631d60d1b2aede6cbc23877528d50b7",
+    "dirty": true
+  },
+  "versions": {
+    "python": "3.12.10",
+    "torch": "2.12.0+cu130",
+    "torch_cuda": "13.0",
+    "numpy": "2.4.4",
+    "scipy": "1.17.1",
+    "networkx": "3.6.1",
+    "torch_geometric": "2.8.0.post1",
+    "pandas": "3.0.2",
+    "matplotlib": "3.10.3"
+  },
+  "platform": "Windows-11-10.0.26200-SP0",
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce GTX 1660 Ti"
+}

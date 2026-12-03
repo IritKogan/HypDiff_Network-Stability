@@ -1,0 +1,113 @@
+CONFIRMATION (fixed in advance; positive = lower bound > 0)
+
+Q1 primary  diffusion_mlp_L0_s20_t999_g0_clip1: count - reference score = -0.0344 [-0.0491, -0.0205] positive=False
+Q2 primary  diffusion_mlp_L0_s20_t999_g0_clip1 - guidance_only_s20_t999_g0_clip1 = +0.0421 [+0.0187, +0.0631] positive=True; excess similarity 0.605 (max 0.6) -> network contributes: False
+Q2 consistency {'within:diffusion_mlp_L0_s20_t999_g0_clip1': False, 'within:diffusion_mlp_L0_s20_t999_g0_clip0': True, 'pooled:diffusion_mlp_L0_s20_t999_g0_clip1': False, 'pooled:diffusion_mlp_L0_s20_t999_g0_clip0': False} all four: False
+Q1 consistency {'within:diffusion_mlp_L0_s20_t999_g0_clip1': False, 'within:diffusion_mlp_L0_s20_t999_g0_clip0': False, 'within:guidance_only_s20_t999_g0_clip1': False, 'within:guidance_only_s20_t999_g0_clip0': False, 'pooled:diffusion_mlp_L0_s20_t999_g0_clip1': True, 'pooled:diffusion_mlp_L0_s20_t999_g0_clip0': True, 'pooled:guidance_only_s20_t999_g0_clip1': True, 'pooled:guidance_only_s20_t999_g0_clip0': True}
+
+== strata_10 (main)
+  within (98 graphs): AUC reference_score 0.6101, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.5757, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.5709, count:guidance_only_s20_t999_g0_clip1 0.5335, count:guidance_only_s20_t999_g0_clip0 0.5483
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0344 [-0.0491, -0.0205]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0392 [-0.0579, -0.0211]
+    q1:guidance_only_s20_t999_g0_clip1: -0.0765 [-0.0958, -0.0580]
+    q1:guidance_only_s20_t999_g0_clip0: -0.0618 [-0.0779, -0.0458]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0421 [+0.0187, +0.0631]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: +0.0227 [+0.0046, +0.0401]
+    coverage {"damaged_graphs": 515, "usable_damaged_graphs": 477, "excluded_damaged_graphs": 38, "graphs": 103, "graphs_included": 98, "graphs_by_usable_damaged": {"0": 5, "1": 2, "2": 1, "3": 0, "4": 2, "5": 93}, "by_size": {"small (<= 17 nodes)": {"graphs": 36, "damaged_graphs": 180, "usable_damaged_graphs": 142, "graphs_with_all_usable": 26, "lost_removed": 183, "removed": 1115}, "medium (17 < n <= 34)": {"graphs": 36, "damaged_graphs": 180, "usable_damaged_graphs": 180, "graphs_with_all_usable": 36, "lost_removed": 0, "removed": 2660}, "large (> 34 nodes)": {"graphs": 31, "damaged_graphs": 155, "usable_damaged_graphs": 155, "graphs_with_all_usable": 31, "lost_removed": 0, "removed": 5100}}}
+  pooled: AUC reference_score 0.5536, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.6875, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.6650, count:guidance_only_s20_t999_g0_clip1 0.6527, count:guidance_only_s20_t999_g0_clip0 0.6806
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: +0.1338 [+0.0829, +0.1829]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: +0.1114 [+0.0541, +0.1646]
+    q1:guidance_only_s20_t999_g0_clip1: +0.0990 [+0.0389, +0.1529]
+    q1:guidance_only_s20_t999_g0_clip0: +0.1270 [+0.0684, +0.1810]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0348 [+0.0154, +0.0548]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0155 [-0.0308, -0.0017]
+    coverage {"by_size": {"small (<= 17 nodes)": {"lost_removed": 0, "removed": 1115}, "medium (17 < n <= 34)": {"lost_removed": 0, "removed": 2660}, "large (> 34 nodes)": {"lost_removed": 0, "removed": 5100}}}
+  within, graphs with ALL damaged graphs usable (reported only) (93 graphs): AUC reference_score 0.6099, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.5854, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.5739, count:guidance_only_s20_t999_g0_clip1 0.5290, count:guidance_only_s20_t999_g0_clip0 0.5477
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0245 [-0.0342, -0.0144]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0360 [-0.0480, -0.0251]
+    q1:guidance_only_s20_t999_g0_clip1: -0.0809 [-0.0964, -0.0671]
+    q1:guidance_only_s20_t999_g0_clip0: -0.0622 [-0.0755, -0.0501]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0565 [+0.0440, +0.0703]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: +0.0262 [+0.0158, +0.0362]
+  within, small (<= 17 nodes) (reported only) (31 graphs): AUC reference_score 0.6320, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.5733, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.5557, count:guidance_only_s20_t999_g0_clip1 0.5219, count:guidance_only_s20_t999_g0_clip0 0.5342
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0587 [-0.0988, -0.0189]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0763 [-0.1299, -0.0188]
+    q1:guidance_only_s20_t999_g0_clip1: -0.1100 [-0.1635, -0.0527]
+    q1:guidance_only_s20_t999_g0_clip0: -0.0977 [-0.1391, -0.0515]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0514 [-0.0250, +0.1119]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: +0.0215 [-0.0332, +0.0721]
+  within, medium (17 < n <= 34) (reported only) (36 graphs): AUC reference_score 0.5936, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.5785, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.5691, count:guidance_only_s20_t999_g0_clip1 0.5287, count:guidance_only_s20_t999_g0_clip0 0.5559
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0150 [-0.0254, -0.0044]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0244 [-0.0380, -0.0109]
+    q1:guidance_only_s20_t999_g0_clip1: -0.0648 [-0.0835, -0.0463]
+    q1:guidance_only_s20_t999_g0_clip0: -0.0377 [-0.0528, -0.0214]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0498 [+0.0312, +0.0695]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: +0.0132 [-0.0043, +0.0300]
+  within, large (> 34 nodes) (reported only) (31 graphs): AUC reference_score 0.6074, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.5747, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.5883, count:guidance_only_s20_t999_g0_clip1 0.5508, count:guidance_only_s20_t999_g0_clip0 0.5535
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0327 [-0.0407, -0.0238]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0191 [-0.0263, -0.0119]
+    q1:guidance_only_s20_t999_g0_clip1: -0.0566 [-0.0677, -0.0462]
+    q1:guidance_only_s20_t999_g0_clip0: -0.0539 [-0.0690, -0.0390]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0240 [+0.0148, +0.0343]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: +0.0348 [+0.0212, +0.0489]
+
+== strata_50 (sensitivity)
+  within (97 graphs): AUC reference_score 0.5325, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.5037, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.5098, count:guidance_only_s20_t999_g0_clip1 0.4979, count:guidance_only_s20_t999_g0_clip0 0.4807
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0288 [-0.0560, -0.0006]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0228 [-0.0527, +0.0070]
+    q1:guidance_only_s20_t999_g0_clip1: -0.0346 [-0.0648, -0.0038]
+    q1:guidance_only_s20_t999_g0_clip0: -0.0518 [-0.0810, -0.0246]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0058 [-0.0303, +0.0446]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: +0.0291 [-0.0084, +0.0724]
+    coverage {"damaged_graphs": 515, "usable_damaged_graphs": 431, "excluded_damaged_graphs": 84, "graphs": 103, "graphs_included": 97, "graphs_by_usable_damaged": {"0": 6, "1": 9, "2": 5, "3": 1, "4": 1, "5": 81}, "by_size": {"small (<= 17 nodes)": {"graphs": 36, "damaged_graphs": 180, "usable_damaged_graphs": 96, "graphs_with_all_usable": 14, "lost_removed": 731, "removed": 1115}, "medium (17 < n <= 34)": {"graphs": 36, "damaged_graphs": 180, "usable_damaged_graphs": 180, "graphs_with_all_usable": 36, "lost_removed": 73, "removed": 2660}, "large (> 34 nodes)": {"graphs": 31, "damaged_graphs": 155, "usable_damaged_graphs": 155, "graphs_with_all_usable": 31, "lost_removed": 0, "removed": 5100}}}
+  pooled: AUC reference_score 0.5169, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.6837, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.6585, count:guidance_only_s20_t999_g0_clip1 0.6447, count:guidance_only_s20_t999_g0_clip0 0.6751
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: +0.1669 [+0.1209, +0.2065]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: +0.1417 [+0.0885, +0.1894]
+    q1:guidance_only_s20_t999_g0_clip1: +0.1279 [+0.0771, +0.1756]
+    q1:guidance_only_s20_t999_g0_clip0: +0.1583 [+0.1079, +0.2047]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0390 [+0.0171, +0.0582]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0166 [-0.0342, -0.0006]
+    coverage {"by_size": {"small (<= 17 nodes)": {"lost_removed": 0, "removed": 1115}, "medium (17 < n <= 34)": {"lost_removed": 0, "removed": 2660}, "large (> 34 nodes)": {"lost_removed": 0, "removed": 5100}}}
+  within, graphs with ALL damaged graphs usable (reported only) (81 graphs): AUC reference_score 0.5358, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.5163, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.5065, count:guidance_only_s20_t999_g0_clip1 0.4862, count:guidance_only_s20_t999_g0_clip0 0.4881
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0196 [-0.0433, +0.0030]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0294 [-0.0460, -0.0132]
+    q1:guidance_only_s20_t999_g0_clip1: -0.0496 [-0.0675, -0.0327]
+    q1:guidance_only_s20_t999_g0_clip0: -0.0477 [-0.0688, -0.0268]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0300 [+0.0125, +0.0496]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: +0.0184 [-0.0010, +0.0384]
+  within, small (<= 17 nodes) (reported only) (30 graphs): AUC reference_score 0.5335, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.4769, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.5100, count:guidance_only_s20_t999_g0_clip1 0.5179, count:guidance_only_s20_t999_g0_clip0 0.4395
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0566 [-0.1383, +0.0294]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0235 [-0.1208, +0.0725]
+    q1:guidance_only_s20_t999_g0_clip1: -0.0156 [-0.1125, +0.0759]
+    q1:guidance_only_s20_t999_g0_clip0: -0.0941 [-0.1825, -0.0103]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0410 [-0.1519, +0.0785]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: +0.0706 [-0.0471, +0.2015]
+  within, medium (17 < n <= 34) (reported only) (36 graphs): AUC reference_score 0.5295, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.5254, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.4991, count:guidance_only_s20_t999_g0_clip1 0.4805, count:guidance_only_s20_t999_g0_clip0 0.5054
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0042 [-0.0243, +0.0171]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0305 [-0.0485, -0.0119]
+    q1:guidance_only_s20_t999_g0_clip1: -0.0491 [-0.0688, -0.0311]
+    q1:guidance_only_s20_t999_g0_clip0: -0.0241 [-0.0405, -0.0063]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0449 [+0.0203, +0.0705]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0063 [-0.0297, +0.0172]
+  within, large (> 34 nodes) (reported only) (31 graphs): AUC reference_score 0.5351, count:diffusion_mlp_L0_s20_t999_g0_clip1 0.5045, count:diffusion_mlp_L0_s20_t999_g0_clip0 0.5220, count:guidance_only_s20_t999_g0_clip1 0.4988, count:guidance_only_s20_t999_g0_clip0 0.4919
+    q1:diffusion_mlp_L0_s20_t999_g0_clip1: -0.0306 [-0.0429, -0.0175]
+    q1:diffusion_mlp_L0_s20_t999_g0_clip0: -0.0131 [-0.0233, -0.0033]
+    q1:guidance_only_s20_t999_g0_clip1: -0.0363 [-0.0496, -0.0228]
+    q1:guidance_only_s20_t999_g0_clip0: -0.0431 [-0.0614, -0.0248]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip1: +0.0057 [-0.0066, +0.0191]
+    q2:diffusion_mlp_L0_s20_t999_g0_clip0: +0.0301 [+0.0143, +0.0464]
+
+NOTE pooled strata: the strata boundaries are quantiles over ALL candidate pairs WITHOUT weights, so
+graphs with many candidate pairs (large graphs) influence where the boundaries fall more than small
+ones; equal graph weights enter only the AUC. The pooled view is a consistency check; boundaries with
+equal graph weights were NOT computed (possible later check).
+size groups: {"cuts": [17.0, 34.0], "tie_rule": "a size equal to a cut goes to the lower group", "graphs": {"small (<= 17 nodes)": 36, "medium (17 < n <= 34)": 36, "large (> 34 nodes)": 31}}
+
+== measures (graph means; MMD on the first repair of each damaged graph)
+  clamp_only_s20: return_rate 0.3714, random_reference 0.0977, excess_similarity 1.0000, mmd_degree 0.0348, mmd_clustering 0.0395, mmd_spectre 0.0304
+  diffusion_mlp_L0_s20_t999_g0_clip1: return_rate 0.3570, random_reference 0.0977, excess_similarity 0.6051, mmd_degree 0.0397, mmd_clustering 0.0381, mmd_spectre 0.0270
+  diffusion_mlp_L0_s20_t999_g0_clip0: return_rate 0.3410, random_reference 0.0977, excess_similarity 0.5544, mmd_degree 0.0441, mmd_clustering 0.0379, mmd_spectre 0.0257
+  guidance_only_s20_t999_g0_clip1: return_rate 0.2805, random_reference 0.0977, excess_similarity 0.4235, mmd_degree 0.0704, mmd_clustering 0.0359, mmd_spectre 0.0213
+  guidance_only_s20_t999_g0_clip0: return_rate 0.2987, random_reference 0.0977, excess_similarity 0.3522, mmd_degree 0.0577, mmd_clustering 0.0367, mmd_spectre 0.0230
+
+damage duplicates: {"all_series": {"graphs_with_duplicates": 1, "duplicate_series": 1, "graphs": 103}, "new_series_only": {"graphs_with_duplicates": 1, "duplicate_series": 1, "graphs": 103}}

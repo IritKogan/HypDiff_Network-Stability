@@ -1,0 +1,12 @@
+{
+  "all_series": {
+    "graphs_with_duplicates": 1,
+    "duplicate_series": 1,
+    "graphs": 103
+  },
+  "new_series_only": {
+    "graphs_with_duplicates": 1,
+    "duplicate_series": 1,
+    "graphs": 103
+  }
+}
