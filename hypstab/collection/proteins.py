@@ -197,6 +197,30 @@ class ProteinsConfirmationSection:
 
 
 @dataclass(frozen=True)
+class ProteinsDiverseBaselineSection:
+    """Diverse baseline WITHOUT diffusion + duplicate / calibration analysis (students 2026-12-03, after the
+    confirmation run; scripts/proteins_diverse_baseline.py). K repairs per damaged graph from the reference's scores:
+    add temperature x Gumbel noise to every candidate's score and keep the top m (0 = the reference itself; large =
+    a random repair). The temperature is tuned on ``tuning_graphs`` validation graphs to match a network's mean excess
+    similarity; the comparison uses the OTHER validation graphs only. Test graphs are never read."""
+    tuning_graphs: int               # validation graphs used to tune the temperature (the rest = evaluation)
+    split_seed: int
+    temperatures: tuple[float, ...]  # candidate temperatures, in score (logit) units
+    noise_seed: int                  # Gumbel noise per (graph, series): the same for every temperature
+    calibration_bins: tuple[int, ...]  # left edges, in repairs out of K, of the calibration table
+
+    def validate(self) -> None:
+        if self.tuning_graphs < 1 or self.split_seed < 0 or self.noise_seed < 0:
+            raise ConfigError("diverse_baseline.tuning_graphs must be >= 1 and the seeds >= 0")
+        temps = list(self.temperatures)
+        if not temps or temps != sorted(set(temps)) or temps[0] < 0:
+            raise ConfigError("diverse_baseline.temperatures must be distinct, increasing and >= 0")
+        bins = list(self.calibration_bins)
+        if not bins or bins[0] != 0 or bins != sorted(set(bins)):
+            raise ConfigError("diverse_baseline.calibration_bins must start at 0 and increase")
+
+
+@dataclass(frozen=True)
 class DenoiserBatchingSection:
     """Computation only (the loss and the one-step-per-epoch rule are unchanged): graphs sorted by size and cut
     into size_buckets groups, each padded only to its own largest graph (diffusion.train_generative_denoiser)."""
@@ -244,6 +268,7 @@ class ProteinsConfig:
     repair: RepairSection
     selection: ProteinsSelectionSection
     confirmation: ProteinsConfirmationSection
+    diverse_baseline: ProteinsDiverseBaselineSection
 
     def validate(self) -> None:
         for f in fields(self):

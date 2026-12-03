@@ -127,9 +127,24 @@ def run(args) -> None:
 # --------------------------------------------------------------------------- analysis (CPU)
 
 
-def analyse(directory: Path) -> dict:
+LATER_SECTIONS = ("diverse_baseline",)   # sections added to the config after a run was saved
+
+
+def load_saved_config(directory: Path, current: str | Path | None = None):
+    """The config SAVED with a run; sections added to the project later (LATER_SECTIONS) are taken from the current
+    config file and listed in the second return value. Everything the run used comes from the saved file."""
     with (directory / "config.toml").open("rb") as handle:
-        config = proteins_config_from_dict(tomllib.load(handle))
+        raw = tomllib.load(handle)
+    with Path(current or REPO_ROOT / "configs" / "hypstab" / "proteins_collection.toml").open("rb") as handle:
+        now = tomllib.load(handle)
+    filled = [s for s in LATER_SECTIONS if s not in raw]
+    for section in filled:
+        raw[section] = now[section]
+    return proteins_config_from_dict(raw), filled
+
+
+def analyse(directory: Path) -> dict:
+    config, _ = load_saved_config(directory)
     conf = config.confirmation
     settings_by_name(config)
     data = {}

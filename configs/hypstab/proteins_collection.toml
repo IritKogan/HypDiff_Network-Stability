@@ -178,3 +178,19 @@ sensitivity_strata = 50                  # [students 2026-12-03; NO SOURCE] repo
 bootstrap = 2000                         # [students 2026-12-03]
 bootstrap_seed = 20261209
 confidence = 0.95
+
+[diverse_baseline]
+# Students 2026-12-03 (after the confirmation run), fixed BEFORE the analysis; CPU only, from the saved confirmation
+# repairs (scripts/proteins_diverse_baseline.py). (1) Duplicates: per damaged graph C candidates, m added, possible
+# repairs = C choose m, expected distinct repairs of K uniform random repairs, observed distinct repairs per method.
+# (2) Diverse baseline without diffusion: per repair, reference score + temperature x Gumbel noise, top m (0 = the
+# reference; large = random). Temperature tuned on tuning_graphs validation graphs to the closest mean excess
+# similarity of each network (confirmation.networks); compared with that network on the OTHER validation graphs only.
+# (3) Calibration table: pairs by count bin, mean count / K vs share of original (removed) edges. Reported by size
+# group too. The clip1 result stays as it was (0.605 > 0.6): matching is for a fair comparison, not a new rule.
+tuning_graphs = 52                       # [students 2026-12-03] about half of the 103 validation graphs
+split_seed = 20261210
+temperatures = [0.0, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0]
+                                         # [NO SOURCE] logit units; per-graph std of the clamp logits ~0.65 (measured)
+noise_seed = 20261211
+calibration_bins = [0, 1, 20, 40, 60, 80]   # [NO SOURCE] 0 | 1-19 | 20-39 | 40-59 | 60-79 | 80-100 of 100 repairs
