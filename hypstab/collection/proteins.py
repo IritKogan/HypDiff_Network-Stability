@@ -159,6 +159,44 @@ class ProteinsSelectionSection:
 
 
 @dataclass(frozen=True)
+class ProteinsConfirmationSection:
+    """Confirmation run of the uncertainty check (students 2026-12-03): NEW damage series on the same validation
+    graphs, a few comparisons fixed in advance (scripts/proteins_confirm.py, hypstab/collection/confirmation.py)."""
+    first_series: int                # first series id (stage A / the counts run used series 0 .. selection.series-1)
+    series: int                      # new series per validation graph: ids first_series .. first_series + series - 1
+    reference: str                   # the single predictor ("good forecaster"): its continuous score defines strata
+    networks: tuple[str, ...]        # trained-network settings; networks[0] = PRIMARY comparison
+    noise_twins: tuple[str, ...]     # matching noise-only settings (same community / t* / guidance / clip), same order
+    strata: int                      # strata of the reference score (main analysis)
+    sensitivity_strata: int          # finer strata, reported as a sensitivity analysis only
+    bootstrap: int                   # bootstrap resamples of validation GRAPHS (all series of a graph together)
+    bootstrap_seed: int
+    confidence: float                # two-sided percentile interval
+
+    def validate(self) -> None:
+        if self.first_series < 0:
+            raise ConfigError(f"confirmation.first_series must be >= 0, got {self.first_series}")
+        for name in ("series", "strata", "sensitivity_strata", "bootstrap"):
+            if getattr(self, name) < 1:
+                raise ConfigError(f"confirmation.{name} must be >= 1, got {getattr(self, name)}")
+        if not self.networks or len(self.networks) != len(self.noise_twins):
+            raise ConfigError("confirmation.networks and confirmation.noise_twins must be non-empty and equally long")
+        names = [self.reference, *self.networks, *self.noise_twins]
+        if len(set(names)) != len(names):
+            raise ConfigError("confirmation: reference, networks and noise_twins must be distinct settings")
+        if not 0 < self.confidence < 1 or self.bootstrap_seed < 0:
+            raise ConfigError("confirmation.confidence must be in (0, 1) and bootstrap_seed >= 0")
+
+    @property
+    def series_ids(self) -> tuple[int, ...]:
+        return tuple(range(self.first_series, self.first_series + self.series))
+
+    @property
+    def settings(self) -> tuple[str, ...]:
+        return (self.reference, *self.networks, *self.noise_twins)
+
+
+@dataclass(frozen=True)
 class DenoiserBatchingSection:
     """Computation only (the loss and the one-step-per-epoch rule are unchanged): graphs sorted by size and cut
     into size_buckets groups, each padded only to its own largest graph (diffusion.train_generative_denoiser)."""
@@ -205,6 +243,7 @@ class ProteinsConfig:
     perturbation: PerturbationSection
     repair: RepairSection
     selection: ProteinsSelectionSection
+    confirmation: ProteinsConfirmationSection
 
     def validate(self) -> None:
         for f in fields(self):
@@ -221,6 +260,9 @@ class ProteinsConfig:
             raise ConfigError("selection.validation_graphs exceeds split.validation_graphs")
         if self.selection.damage_fraction not in self.perturbation.damage_fractions:
             raise ConfigError("selection.damage_fraction must be one of perturbation.damage_fractions")
+        if self.confirmation.first_series < self.selection.series:
+            raise ConfigError("confirmation.first_series must be >= selection.series (new series, never the ones "
+                              "used for selection)")
         if any(t >= self.diffusion.timesteps for t in self.repair.t_star_candidates):
             raise ConfigError("repair.t_star_candidates must be < diffusion.timesteps")
         if "gcn" in self.denoiser.architectures:

@@ -161,18 +161,26 @@ def open_selection(config, out_dir: Path) -> None:
     saved.write_text(text, encoding="utf-8")
 
 
-def build_batches(config, graphs) -> list[dict]:
-    """Damaged validation graphs, sorted by size, cut into batches of selection.graphs_per_batch (same for all)."""
+def build_batches(config, graphs, series_ids=None) -> list[dict]:
+    """Damaged validation graphs, sorted by size, cut into batches of selection.graphs_per_batch (same for all).
+
+    ``series_ids`` = the REAL series numbers to use (default 0 .. selection.series - 1, as stage A). Every series
+    has its own random stream (experiment.damage._series_rng), so series s is the same whatever else is drawn, and
+    the batch noise seed uses the real id s (series 0 = stage A's seeds; new ids = new seeds)."""
     sel = config.selection
+    series_ids = tuple(range(sel.series)) if series_ids is None else tuple(series_ids)
+    drawn = max(series_ids) + 1
     order = sorted(range(len(graphs)), key=lambda i: (graphs[i].node_count, graphs[i].index))
     batches = []
-    for s in range(sel.series):
+    for s in series_ids:
         for b, start in enumerate(range(0, len(order), sel.graphs_per_batch)):
             members = [graphs[i] for i in order[start:start + sel.graphs_per_batch]]
             visible, removed = [], []
             for g in members:
-                series = damage_series_for_graph(g, (sel.damage_fraction,), ("random",), sel.series,
+                series = damage_series_for_graph(g, (sel.damage_fraction,), ("random",), drawn,
                                                  config.perturbation.seed)["random"][s]
+                if series.series_index != s:
+                    raise AssertionError("damage series id mismatch")
                 v, r = split_damage(g, series, 0)
                 visible.append(v)
                 removed.append(r)

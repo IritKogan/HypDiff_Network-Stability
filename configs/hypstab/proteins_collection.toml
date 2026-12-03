@@ -157,3 +157,24 @@ excess_similarity_max = 0.6              # [students 2026-12-02; NO SOURCE] half
 frequency_bins = [0, 1, 10, 50, 90]      # [as pilot 2; NO SOURCE] 0 | 1-9 | 10-49 | 50-89 | 90+ of 100 repairs
 realism_repairs_per_graph = 1            # [NO SOURCE] MMD on the first repair of each damaged graph (103 vs 103
                                          # complete graphs); all 100 x 103 would be slow and add little
+
+[confirmation]
+# Confirmation of the uncertainty check (students 2026-12-03, fixed BEFORE the run; scripts/proteins_confirm.py).
+# Same 103 validation graphs, NEW damage series (ids 1..5; stage A used series 0), same batches / noise seeds for every
+# setting (paired). Every repair's added edges are saved. Question 1: does the repair COUNT rank removed edges above
+# non-edges better than the reference's continuous score, inside strata of that score? Question 2: does the trained
+# network's count do better than its noise-only twin? Strata = quantiles of the reference score over ALL candidate
+# pairs (no labels used); PRIMARY = strata inside each damaged graph, networks[0] (clip1); consistency = pooled strata
+# and networks[1] (clip0); sensitivity = sensitivity_strata. Every graph weighs the same. A difference counts as
+# positive iff its lower confidence bound is > 0. A network claim also needs mean excess similarity <=
+# selection.excess_similarity_max. Validation graphs were used for selection: the test run is still needed.
+first_series = 1                         # [students 2026-12-03]
+series = 5                               # [students 2026-12-03] 5 per graph -> 515 damaged graphs
+reference = "clamp_only_s20"             # [students 2026-12-02] the "good forecaster" of the counts run
+networks = ["diffusion_mlp_L0_s20_t999_g0_clip1", "diffusion_mlp_L0_s20_t999_g0_clip0"]
+noise_twins = ["guidance_only_s20_t999_g0_clip1", "guidance_only_s20_t999_g0_clip0"]
+strata = 10                              # [students 2026-12-03; NO SOURCE] deciles, as the counts run
+sensitivity_strata = 50                  # [students 2026-12-03; NO SOURCE] reported only, never decides
+bootstrap = 2000                         # [students 2026-12-03]
+bootstrap_seed = 20261209
+confidence = 0.95
