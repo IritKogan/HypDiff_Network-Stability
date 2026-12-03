@@ -221,6 +221,53 @@ class ProteinsDiverseBaselineSection:
 
 
 @dataclass(frozen=True)
+class ProteinsTestRunSection:
+    """The first TEST run (Decision 16 item 7, settings fixed 2026-12-03 after validation, before any test graph is
+    read; scripts/proteins_test_run.py). Every method repairs the SAME damaged test graphs: nested cumulative levels
+    per series, the same noise seed per (series, batch) for every method and level (paired)."""
+    reference: str                   # deterministic encoder predictor (clamp)
+    primary: str                     # the diffusion setting reported as THE result
+    consistency: tuple[str, ...]     # further diffusion settings, reported as consistency checks
+    noise_twins: tuple[str, ...]     # noise-only twins of (primary, *consistency), same order
+    damage_fractions: tuple[float, ...]   # nested cumulative levels
+    series: int                      # damage series per test graph
+    series_per_file: int             # series saved together (resume granularity)
+    seed: int                        # repair noise seed
+    baseline_temperature: float      # encoder + randomness baseline (diverse_baseline), tuned on validation
+    baseline_seed: int
+    random_seed: int                 # uniformly random repairs (sampled, not only the formula)
+    realism_series: int              # MMD on the first repair of the first realism_series series of every graph
+    smoke_graphs: int                # --smoke: this many VALIDATION graphs (never test graphs)
+    smoke_series: int
+    disk_safety_factor: float        # free space needed = projected size (measured in --smoke) x this factor
+
+    def validate(self) -> None:
+        if len(self.noise_twins) != 1 + len(self.consistency):
+            raise ConfigError("test_run.noise_twins must have one twin for primary and for each consistency setting")
+        names = [self.reference, self.primary, *self.consistency, *self.noise_twins]
+        if len(set(names)) != len(names):
+            raise ConfigError("test_run: settings must be distinct")
+        fr = list(self.damage_fractions)
+        if not fr or fr != sorted(set(fr)) or not all(0 < f < 1 for f in fr):
+            raise ConfigError("test_run.damage_fractions must be increasing and in (0, 1)")
+        for name in ("series", "series_per_file", "realism_series", "smoke_graphs", "smoke_series"):
+            if getattr(self, name) < 1:
+                raise ConfigError(f"test_run.{name} must be >= 1, got {getattr(self, name)}")
+        if self.realism_series > self.series:
+            raise ConfigError("test_run.realism_series must be <= test_run.series")
+        if self.baseline_temperature < 0 or self.disk_safety_factor < 1:
+            raise ConfigError("test_run.baseline_temperature must be >= 0 and disk_safety_factor >= 1")
+
+    @property
+    def settings(self) -> tuple[str, ...]:
+        return (self.reference, self.primary, *self.consistency, *self.noise_twins)
+
+    @property
+    def networks(self) -> tuple[str, ...]:
+        return (self.primary, *self.consistency)
+
+
+@dataclass(frozen=True)
 class DenoiserBatchingSection:
     """Computation only (the loss and the one-step-per-epoch rule are unchanged): graphs sorted by size and cut
     into size_buckets groups, each padded only to its own largest graph (diffusion.train_generative_denoiser)."""
@@ -269,6 +316,7 @@ class ProteinsConfig:
     selection: ProteinsSelectionSection
     confirmation: ProteinsConfirmationSection
     diverse_baseline: ProteinsDiverseBaselineSection
+    test_run: ProteinsTestRunSection
 
     def validate(self) -> None:
         for f in fields(self):

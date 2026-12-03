@@ -79,13 +79,17 @@ def gumbel_top_m(score: np.ndarray, candidate_keys: np.ndarray, m: int, temperat
     return out
 
 
-def make_baseline(reference: SavedRepairs, temperature: float, noise_seed: int) -> SavedRepairs:
-    """The diverse baseline on the reference's damaged graphs (same candidates, labels, visible edges)."""
+def make_baseline(reference: SavedRepairs, temperature: float, noise_seed: int,
+                  uniform: bool = False) -> SavedRepairs:
+    """The diverse baseline on the reference's damaged graphs (same candidates, labels, visible edges).
+    ``uniform=True``: every candidate gets the same score, so each repair is a uniformly random m-subset."""
     k = reference.reconstructions
     counts, added = [], []
     for d in range(len(reference)):
         sl = reference.candidates(d)
         keys, score = reference.candidate_key[sl], reference.mean_score[sl]
+        if uniform:
+            score = np.zeros_like(score)
         noise = baseline_noise(noise_seed, reference.graph_index[d], reference.series[d], k, len(keys))
         rows = gumbel_top_m(score, keys, int(reference.removed_count[d]), temperature, noise)
         counts.append(pair_counts(rows, keys))
