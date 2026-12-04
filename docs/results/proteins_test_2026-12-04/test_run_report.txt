@@ -1,0 +1,188 @@
+PROTEINS TEST RUN (settings fixed 2026-12-03 before the test graphs were read)
+commits ['1d588f7a2a3ea13659c9d5418fcc7159bd8bf0a1'] dirty [False]; nested (graph, series) pairs checked 10400; config filled from current file: []
+settings {"reference": "clamp_only_s20", "primary": "diffusion_mlp_L0_s20_t999_g0_clip0", "consistency": ["diffusion_mlp_L0_s20_t999_g0_clip1"], "noise_twins": ["guidance_only_s20_t999_g0_clip0", "guidance_only_s20_t999_g0_clip1"], "baseline_temperature": 0.1}
+
+a - b with 95% interval over GRAPHS (positive = a higher)
+
+== L10: 104 graphs, 5200 damaged graphs; stratified coverage {"usable_damaged_graphs": 4895, "excluded_damaged_graphs": 305, "lost_removed_edges": 474}
+  primary_vs_noise_twin (diffusion_mlp_L0_s20_t999_g0_clip0 - guidance_only_s20_t999_g0_clip0)
+    return_rate: +0.0822 [+0.0687, +0.0964]
+    frequency_auc: -0.0409 [-0.0516, -0.0303]
+    excess_similarity: +0.2165 [+0.1941, +0.2398]
+    distinct: -19.9058 [-23.7937, -16.2486]
+    stratified_auc: +0.0240 [+0.0132, +0.0355]
+  primary_vs_baseline (diffusion_mlp_L0_s20_t999_g0_clip0 - baseline)
+    return_rate: -0.0044 [-0.0118, +0.0067]
+    frequency_auc: -0.0279 [-0.0347, -0.0205]
+    excess_similarity: +0.0516 [+0.0356, +0.0710]
+    distinct: -2.3610 [-3.3282, -1.4014]
+    stratified_auc: -0.0114 [-0.0202, -0.0026]
+  primary_vs_clamp (diffusion_mlp_L0_s20_t999_g0_clip0 - clamp_only_s20)
+    return_rate: -0.0437 [-0.0542, -0.0322]
+    frequency_auc: +0.1116 [+0.1008, +0.1218]
+    excess_similarity: -0.5540 [-0.5830, -0.5204]
+    distinct: +55.3173 [+48.1648, +62.0961]
+    stratified_auc: +0.0532 [+0.0388, +0.0709]
+  primary_vs_random (diffusion_mlp_L0_s20_t999_g0_clip0 - random)
+    return_rate: +0.2611 [+0.2267, +0.2980]
+    frequency_auc: +0.2712 [+0.2481, +0.2931]
+    excess_similarity: +0.4460 [+0.4171, +0.4796]
+    distinct: -35.9369 [-42.3479, -30.0684]
+    stratified_auc: +0.1512 [+0.1308, +0.1714]
+  consistency_vs_noise_twin:diffusion_mlp_L0_s20_t999_g0_clip1 (diffusion_mlp_L0_s20_t999_g0_clip1 - guidance_only_s20_t999_g0_clip1)
+    return_rate: +0.0931 [+0.0757, +0.1113]
+    frequency_auc: -0.0341 [-0.0432, -0.0244]
+    excess_similarity: +0.1858 [+0.1619, +0.2097]
+    distinct: -20.7033 [-24.4354, -16.9473]
+    stratified_auc: +0.0444 [+0.0305, +0.0589]
+  consistency_vs_baseline:diffusion_mlp_L0_s20_t999_g0_clip1 (diffusion_mlp_L0_s20_t999_g0_clip1 - baseline)
+    return_rate: +0.0042 [-0.0051, +0.0173]
+    frequency_auc: -0.0416 [-0.0517, -0.0324]
+    excess_similarity: +0.0915 [+0.0723, +0.1144]
+    distinct: -6.6735 [-8.2884, -5.2160]
+    stratified_auc: -0.0132 [-0.0245, -0.0032]
+  primary count vs reference score (stratified): -0.0375 [-0.0478, -0.0274]
+  means (all graphs): clamp_only_s20: return_rate 0.344, frequency_auc 0.660, excess_similarity 1.000, distinct 1.000; diffusion_mlp_L0_s20_t999_g0_clip0: return_rate 0.300, frequency_auc 0.771, excess_similarity 0.446, distinct 56.317; diffusion_mlp_L0_s20_t999_g0_clip1: return_rate 0.309, frequency_auc 0.758, excess_similarity 0.486, distinct 52.005; guidance_only_s20_t999_g0_clip0: return_rate 0.218, frequency_auc 0.812, excess_similarity 0.230, distinct 76.223; guidance_only_s20_t999_g0_clip1: return_rate 0.216, frequency_auc 0.792, excess_similarity 0.300, distinct 72.708; baseline: return_rate 0.305, frequency_auc 0.799, excess_similarity 0.394, distinct 58.678; random: return_rate 0.039, frequency_auc 0.500, excess_similarity -0.000, distinct 92.254
+  MMD clamp_only_s20: mmd_degree 0.0086, mmd_clustering 0.0338, mmd_spectre 0.0112
+  MMD diffusion_mlp_L0_s20_t999_g0_clip0: mmd_degree 0.0098, mmd_clustering 0.0334, mmd_spectre 0.0102
+  MMD diffusion_mlp_L0_s20_t999_g0_clip1: mmd_degree 0.0087, mmd_clustering 0.0352, mmd_spectre 0.0095
+  MMD guidance_only_s20_t999_g0_clip0: mmd_degree 0.0161, mmd_clustering 0.0362, mmd_spectre 0.0078
+  MMD guidance_only_s20_t999_g0_clip1: mmd_degree 0.0156, mmd_clustering 0.0324, mmd_spectre 0.0098
+  MMD baseline: mmd_degree 0.0086, mmd_clustering 0.0354, mmd_spectre 0.0073
+  MMD random: mmd_degree 0.0189, mmd_clustering 0.0460, mmd_spectre 0.0216
+  p_e clamp_only_s20: edges 6081, quantiles {"q05": 0.0, "q25": 0.0, "q50": 0.0, "q75": 0.5, "q95": 1.0}, minus random median -0.006
+  p_e diffusion_mlp_L0_s20_t999_g0_clip0: edges 6081, quantiles {"q05": 0.0, "q25": 0.0, "q50": 0.06, "q75": 0.364, "q95": 0.836}, minus random median +0.048
+  p_e diffusion_mlp_L0_s20_t999_g0_clip1: edges 6081, quantiles {"q05": 0.0, "q25": 0.0, "q50": 0.0525, "q75": 0.3566666666666667, "q95": 0.88}, minus random median +0.038
+  p_e guidance_only_s20_t999_g0_clip0: edges 6081, quantiles {"q05": 0.0, "q25": 0.006, "q50": 0.07875, "q75": 0.24666666666666667, "q95": 0.525}, minus random median +0.064
+  p_e guidance_only_s20_t999_g0_clip1: edges 6081, quantiles {"q05": 0.0, "q25": 0.0033333333333333335, "q50": 0.06571428571428571, "q75": 0.24333333333333335, "q95": 0.5725}, minus random median +0.051
+  p_e baseline: edges 6081, quantiles {"q05": 0.0, "q25": 0.005, "q50": 0.07666666666666666, "q75": 0.33666666666666667, "q95": 0.87}, minus random median +0.065
+  p_e random: edges 6081, quantiles {"q05": 0.0016666666666666668, "q25": 0.006, "q50": 0.01, "q75": 0.01875, "q95": 0.05}, minus random median -0.000
+  calibration clamp_only_s20: 0: 3162050, 0.00 -> 0.01; 1-19: 0; 20-39: 0; 40-59: 0; 60-79: 0; 80-100: 30800, 1.00 -> 0.26
+  calibration diffusion_mlp_L0_s20_t999_g0_clip0: 0: 3050343, 0.00 -> 0.00; 1-19: 89927, 0.06 -> 0.07; 20-39: 23462, 0.28 -> 0.11; 40-59: 13658, 0.49 -> 0.17; 60-79: 8663, 0.69 -> 0.24; 80-100: 6797, 0.91 -> 0.46
+  calibration diffusion_mlp_L0_s20_t999_g0_clip1: 0: 3070686, 0.00 -> 0.00; 1-19: 72433, 0.06 -> 0.08; 20-39: 18661, 0.28 -> 0.12; 40-59: 11984, 0.49 -> 0.16; 60-79: 9098, 0.69 -> 0.21; 80-100: 9988, 0.91 -> 0.37
+  calibration guidance_only_s20_t999_g0_clip0: 0: 2961668, 0.00 -> 0.00; 1-19: 175614, 0.06 -> 0.06; 20-39: 35669, 0.28 -> 0.13; 40-59: 14094, 0.48 -> 0.20; 60-79: 4555, 0.67 -> 0.25; 80-100: 1250, 0.88 -> 0.48
+  calibration guidance_only_s20_t999_g0_clip1: 0: 2985362, 0.00 -> 0.00; 1-19: 155484, 0.05 -> 0.07; 20-39: 28690, 0.28 -> 0.13; 40-59: 12856, 0.48 -> 0.18; 60-79: 6204, 0.68 -> 0.23; 80-100: 4254, 0.91 -> 0.26
+  calibration baseline: 0: 2973818, 0.00 -> 0.00; 1-19: 169542, 0.05 -> 0.06; 20-39: 27235, 0.28 -> 0.12; 40-59: 11010, 0.48 -> 0.20; 60-79: 5492, 0.69 -> 0.30; 80-100: 5753, 0.92 -> 0.56
+  calibration random: 0: 1418000, 0.00 -> 0.01; 1-19: 1774398, 0.02 -> 0.01; 20-39: 253, 0.22 -> 0.15; 40-59: 197, 0.50 -> 0.50; 60-79: 2, 0.61 -> 1.00; 80-100: 0
+
+== L20: 104 graphs, 5200 damaged graphs; stratified coverage {"usable_damaged_graphs": 4952, "excluded_damaged_graphs": 248, "lost_removed_edges": 998}
+  primary_vs_noise_twin (diffusion_mlp_L0_s20_t999_g0_clip0 - guidance_only_s20_t999_g0_clip0)
+    return_rate: +0.0619 [+0.0534, +0.0704]
+    frequency_auc: -0.0226 [-0.0305, -0.0150]
+    excess_similarity: +0.2135 [+0.1909, +0.2352]
+    distinct: -16.7498 [-20.6499, -13.2915]
+    stratified_auc: +0.0288 [+0.0205, +0.0374]
+  primary_vs_baseline (diffusion_mlp_L0_s20_t999_g0_clip0 - baseline)
+    return_rate: -0.0143 [-0.0176, -0.0111]
+    frequency_auc: -0.0204 [-0.0248, -0.0161]
+    excess_similarity: +0.0198 [+0.0018, +0.0406]
+    distinct: +0.2421 [-0.3833, +0.8951]
+    stratified_auc: -0.0096 [-0.0177, -0.0018]
+  primary_vs_clamp (diffusion_mlp_L0_s20_t999_g0_clip0 - clamp_only_s20)
+    return_rate: -0.0370 [-0.0430, -0.0313]
+    frequency_auc: +0.1057 [+0.0967, +0.1136]
+    excess_similarity: -0.4784 [-0.5005, -0.4546]
+    distinct: +66.2910 [+59.1604, +73.0502]
+    stratified_auc: +0.0417 [+0.0292, +0.0574]
+  primary_vs_random (diffusion_mlp_L0_s20_t999_g0_clip0 - random)
+    return_rate: +0.2782 [+0.2497, +0.3062]
+    frequency_auc: +0.2766 [+0.2587, +0.2936]
+    excess_similarity: +0.5216 [+0.4995, +0.5454]
+    distinct: -28.6346 [-35.2057, -22.6385]
+    stratified_auc: +0.1129 [+0.0966, +0.1292]
+  consistency_vs_noise_twin:diffusion_mlp_L0_s20_t999_g0_clip1 (diffusion_mlp_L0_s20_t999_g0_clip1 - guidance_only_s20_t999_g0_clip1)
+    return_rate: +0.0831 [+0.0722, +0.0938]
+    frequency_auc: -0.0166 [-0.0232, -0.0095]
+    excess_similarity: +0.2003 [+0.1823, +0.2175]
+    distinct: -17.6727 [-21.3198, -14.2594]
+    stratified_auc: +0.0519 [+0.0393, +0.0657]
+  consistency_vs_baseline:diffusion_mlp_L0_s20_t999_g0_clip1 (diffusion_mlp_L0_s20_t999_g0_clip1 - baseline)
+    return_rate: -0.0009 [-0.0057, +0.0039]
+    frequency_auc: -0.0281 [-0.0334, -0.0230]
+    excess_similarity: +0.0672 [+0.0486, +0.0874]
+    distinct: -3.7298 [-4.5672, -2.9325]
+    stratified_auc: -0.0023 [-0.0090, +0.0052]
+  primary count vs reference score (stratified): -0.0305 [-0.0384, -0.0217]
+  means (all graphs): clamp_only_s20: return_rate 0.381, frequency_auc 0.670, excess_similarity 1.000, distinct 1.000; diffusion_mlp_L0_s20_t999_g0_clip0: return_rate 0.344, frequency_auc 0.775, excess_similarity 0.522, distinct 67.291; diffusion_mlp_L0_s20_t999_g0_clip1: return_rate 0.357, frequency_auc 0.768, excess_similarity 0.569, distinct 63.319; guidance_only_s20_t999_g0_clip0: return_rate 0.282, frequency_auc 0.798, excess_similarity 0.308, distinct 84.041; guidance_only_s20_t999_g0_clip1: return_rate 0.274, frequency_auc 0.784, excess_similarity 0.369, distinct 80.992; baseline: return_rate 0.358, frequency_auc 0.796, excess_similarity 0.502, distinct 67.049; random: return_rate 0.066, frequency_auc 0.499, excess_similarity 0.000, distinct 95.926
+  MMD clamp_only_s20: mmd_degree 0.0234, mmd_clustering 0.0445, mmd_spectre 0.0246
+  MMD diffusion_mlp_L0_s20_t999_g0_clip0: mmd_degree 0.0272, mmd_clustering 0.0441, mmd_spectre 0.0200
+  MMD diffusion_mlp_L0_s20_t999_g0_clip1: mmd_degree 0.0230, mmd_clustering 0.0435, mmd_spectre 0.0193
+  MMD guidance_only_s20_t999_g0_clip0: mmd_degree 0.0356, mmd_clustering 0.0415, mmd_spectre 0.0141
+  MMD guidance_only_s20_t999_g0_clip1: mmd_degree 0.0411, mmd_clustering 0.0432, mmd_spectre 0.0140
+  MMD baseline: mmd_degree 0.0250, mmd_clustering 0.0423, mmd_spectre 0.0202
+  MMD random: mmd_degree 0.0337, mmd_clustering 0.0445, mmd_spectre 0.0373
+  p_e clamp_only_s20: edges 6110, quantiles {"q05": 0.0, "q25": 0.0, "q50": 0.16666666666666666, "q75": 0.5714285714285714, "q95": 0.9090909090909091}, minus random median +0.150
+  p_e diffusion_mlp_L0_s20_t999_g0_clip0: edges 6110, quantiles {"q05": 0.0, "q25": 0.03148809523809524, "q50": 0.16851648351648352, "q75": 0.45666666666666667, "q95": 0.7944134615384616}, minus random median +0.143
+  p_e diffusion_mlp_L0_s20_t999_g0_clip1: edges 6110, quantiles {"q05": 0.0, "q25": 0.023, "q50": 0.17, "q75": 0.4633333333333333, "q95": 0.8482538461538462}, minus random median +0.144
+  p_e guidance_only_s20_t999_g0_clip0: edges 6110, quantiles {"q05": 0.0, "q25": 0.04675, "q50": 0.1644155844155844, "q75": 0.3538221153846154, "q95": 0.6010625}, minus random median +0.138
+  p_e guidance_only_s20_t999_g0_clip1: edges 6110, quantiles {"q05": 0.0, "q25": 0.0425, "q50": 0.15379807692307693, "q75": 0.34, "q95": 0.6033333333333334}, minus random median +0.128
+  p_e baseline: edges 6110, quantiles {"q05": 0.0, "q25": 0.035, "q50": 0.173875, "q75": 0.4674107142857143, "q95": 0.8411111111111111}, minus random median +0.150
+  p_e random: edges 6110, quantiles {"q05": 0.007272727272727273, "q25": 0.013636363636363636, "q50": 0.02142857142857143, "q75": 0.03452020202020202, "q95": 0.08631250000000001}, minus random median -0.000
+  calibration clamp_only_s20: 0: 3162050, 0.00 -> 0.01; 1-19: 0; 20-39: 0; 40-59: 0; 60-79: 0; 80-100: 61050, 1.00 -> 0.30
+  calibration diffusion_mlp_L0_s20_t999_g0_clip0: 0: 3016953, 0.00 -> 0.01; 1-19: 108391, 0.06 -> 0.11; 20-39: 34272, 0.29 -> 0.16; 40-59: 22494, 0.49 -> 0.19; 60-79: 18024, 0.69 -> 0.24; 80-100: 22966, 0.92 -> 0.40
+  calibration diffusion_mlp_L0_s20_t999_g0_clip1: 0: 3044988, 0.00 -> 0.01; 1-19: 88016, 0.06 -> 0.12; 20-39: 24669, 0.29 -> 0.16; 40-59: 18417, 0.49 -> 0.19; 60-79: 16946, 0.69 -> 0.23; 80-100: 30064, 0.93 -> 0.36
+  calibration guidance_only_s20_t999_g0_clip0: 0: 2903226, 0.00 -> 0.01; 1-19: 211878, 0.06 -> 0.07; 20-39: 51387, 0.28 -> 0.16; 40-59: 30129, 0.49 -> 0.23; 60-79: 17715, 0.69 -> 0.28; 80-100: 8765, 0.88 -> 0.36
+  calibration guidance_only_s20_t999_g0_clip1: 0: 2928874, 0.00 -> 0.01; 1-19: 192286, 0.06 -> 0.09; 20-39: 44574, 0.28 -> 0.16; 40-59: 25956, 0.49 -> 0.20; 60-79: 16729, 0.69 -> 0.25; 80-100: 14681, 0.91 -> 0.31
+  calibration baseline: 0: 2940549, 0.00 -> 0.01; 1-19: 186417, 0.05 -> 0.08; 20-39: 39650, 0.28 -> 0.15; 40-59: 21035, 0.49 -> 0.21; 60-79: 13915, 0.69 -> 0.27; 80-100: 21534, 0.94 -> 0.45
+  calibration random: 0: 728981, 0.00 -> 0.01; 1-19: 2491256, 0.02 -> 0.02; 20-39: 2532, 0.24 -> 0.21; 40-59: 51, 0.48 -> 0.47; 60-79: 280, 0.67 -> 0.66; 80-100: 0
+
+== L30: 104 graphs, 5200 damaged graphs; stratified coverage {"usable_damaged_graphs": 4986, "excluded_damaged_graphs": 214, "lost_removed_edges": 1871}
+  primary_vs_noise_twin (diffusion_mlp_L0_s20_t999_g0_clip0 - guidance_only_s20_t999_g0_clip0)
+    return_rate: +0.0500 [+0.0437, +0.0561]
+    frequency_auc: -0.0089 [-0.0149, -0.0029]
+    excess_similarity: +0.2020 [+0.1811, +0.2230]
+    distinct: -13.8260 [-17.2751, -10.6635]
+    stratified_auc: +0.0188 [+0.0084, +0.0281]
+  primary_vs_baseline (diffusion_mlp_L0_s20_t999_g0_clip0 - baseline)
+    return_rate: -0.0177 [-0.0203, -0.0152]
+    frequency_auc: -0.0194 [-0.0227, -0.0159]
+    excess_similarity: -0.0126 [-0.0271, +0.0036]
+    distinct: +1.8865 [+0.9906, +2.7486]
+    stratified_auc: -0.0146 [-0.0237, -0.0063]
+  primary_vs_clamp (diffusion_mlp_L0_s20_t999_g0_clip0 - clamp_only_s20)
+    return_rate: -0.0329 [-0.0371, -0.0288]
+    frequency_auc: +0.0884 [+0.0814, +0.0952]
+    excess_similarity: -0.4448 [-0.4644, -0.4255]
+    distinct: +73.3473 [+66.9449, +79.6381]
+    stratified_auc: +0.0289 [+0.0187, +0.0396]
+  primary_vs_random (diffusion_mlp_L0_s20_t999_g0_clip0 - random)
+    return_rate: +0.2707 [+0.2479, +0.2923]
+    frequency_auc: +0.2573 [+0.2417, +0.2716]
+    excess_similarity: +0.5552 [+0.5356, +0.5745]
+    distinct: -22.9433 [-29.0725, -17.5361]
+    stratified_auc: +0.0832 [+0.0695, +0.0976]
+  consistency_vs_noise_twin:diffusion_mlp_L0_s20_t999_g0_clip1 (diffusion_mlp_L0_s20_t999_g0_clip1 - guidance_only_s20_t999_g0_clip1)
+    return_rate: +0.0788 [+0.0709, +0.0865]
+    frequency_auc: -0.0011 [-0.0070, +0.0057]
+    excess_similarity: +0.1911 [+0.1751, +0.2070]
+    distinct: -15.3867 [-18.9849, -12.1800]
+    stratified_auc: +0.0404 [+0.0302, +0.0504]
+  consistency_vs_baseline:diffusion_mlp_L0_s20_t999_g0_clip1 (diffusion_mlp_L0_s20_t999_g0_clip1 - baseline)
+    return_rate: -0.0042 [-0.0073, -0.0011]
+    frequency_auc: -0.0230 [-0.0267, -0.0195]
+    excess_similarity: +0.0415 [+0.0260, +0.0582]
+    distinct: -2.6927 [-3.3491, -2.0507]
+    stratified_auc: -0.0071 [-0.0163, +0.0018]
+  primary count vs reference score (stratified): -0.0344 [-0.0416, -0.0279]
+  means (all graphs): clamp_only_s20: return_rate 0.395, frequency_auc 0.667, excess_similarity 1.000, distinct 1.000; diffusion_mlp_L0_s20_t999_g0_clip0: return_rate 0.362, frequency_auc 0.756, excess_similarity 0.555, distinct 74.347; diffusion_mlp_L0_s20_t999_g0_clip1: return_rate 0.376, frequency_auc 0.752, excess_similarity 0.609, distinct 69.768; guidance_only_s20_t999_g0_clip0: return_rate 0.312, frequency_auc 0.765, excess_similarity 0.353, distinct 88.173; guidance_only_s20_t999_g0_clip1: return_rate 0.297, frequency_auc 0.753, excess_similarity 0.418, distinct 85.155; baseline: return_rate 0.380, frequency_auc 0.775, excess_similarity 0.568, distinct 72.461; random: return_rate 0.092, frequency_auc 0.499, excess_similarity -0.000, distinct 97.291
+  MMD clamp_only_s20: mmd_degree 0.0383, mmd_clustering 0.0477, mmd_spectre 0.0319
+  MMD diffusion_mlp_L0_s20_t999_g0_clip0: mmd_degree 0.0432, mmd_clustering 0.0479, mmd_spectre 0.0243
+  MMD diffusion_mlp_L0_s20_t999_g0_clip1: mmd_degree 0.0390, mmd_clustering 0.0449, mmd_spectre 0.0301
+  MMD guidance_only_s20_t999_g0_clip0: mmd_degree 0.0591, mmd_clustering 0.0471, mmd_spectre 0.0273
+  MMD guidance_only_s20_t999_g0_clip1: mmd_degree 0.0806, mmd_clustering 0.0462, mmd_spectre 0.0239
+  MMD baseline: mmd_degree 0.0356, mmd_clustering 0.0434, mmd_spectre 0.0254
+  MMD random: mmd_degree 0.0425, mmd_clustering 0.0515, mmd_spectre 0.0453
+  p_e clamp_only_s20: edges 6110, quantiles {"q05": 0.0, "q25": 0.07142857142857142, "q50": 0.2631578947368421, "q75": 0.5454545454545454, "q95": 0.8333333333333334}, minus random median +0.220
+  p_e diffusion_mlp_L0_s20_t999_g0_clip0: edges 6110, quantiles {"q05": 0.0, "q25": 0.08142857142857143, "q50": 0.23710084033613446, "q75": 0.47, "q95": 0.7385166666666667}, minus random median +0.197
+  p_e diffusion_mlp_L0_s20_t999_g0_clip1: edges 6110, quantiles {"q05": 0.0, "q25": 0.08145604395604396, "q50": 0.23894444444444446, "q75": 0.4816666666666667, "q95": 0.782186507936508}, minus random median +0.200
+  p_e guidance_only_s20_t999_g0_clip0: edges 6110, quantiles {"q05": 0.00125, "q25": 0.09208823529411764, "q50": 0.2175, "q75": 0.3808173076923077, "q95": 0.5932179487179488}, minus random median +0.175
+  p_e guidance_only_s20_t999_g0_clip1: edges 6110, quantiles {"q05": 0.001023684210526315, "q25": 0.08307692307692308, "q50": 0.20262013729977116, "q75": 0.3608603896103896, "q95": 0.5778571428571428}, minus random median +0.164
+  p_e baseline: edges 6110, quantiles {"q05": 0.0009090909090909091, "q25": 0.08734782608695651, "q50": 0.2425, "q75": 0.49537179487179483, "q95": 0.7914062500000002}, minus random median +0.201
+  p_e random: edges 6110, quantiles {"q05": 0.012222222222222223, "q25": 0.020625, "q50": 0.03142857142857143, "q75": 0.04919166666666667, "q95": 0.12623809523809543}, minus random median -0.000
+  calibration clamp_only_s20: 0: 3162050, 0.00 -> 0.02; 1-19: 0; 20-39: 0; 40-59: 0; 60-79: 0; 80-100: 91750, 1.00 -> 0.33
+  calibration diffusion_mlp_L0_s20_t999_g0_clip0: 0: 2985046, 0.00 -> 0.01; 1-19: 128547, 0.06 -> 0.13; 20-39: 43412, 0.29 -> 0.17; 40-59: 29526, 0.49 -> 0.21; 60-79: 24889, 0.69 -> 0.26; 80-100: 42380, 0.93 -> 0.40
+  calibration diffusion_mlp_L0_s20_t999_g0_clip1: 0: 3021763, 0.00 -> 0.01; 1-19: 102631, 0.06 -> 0.14; 20-39: 31220, 0.29 -> 0.18; 40-59: 23186, 0.49 -> 0.21; 60-79: 22161, 0.70 -> 0.24; 80-100: 52839, 0.94 -> 0.37
+  calibration guidance_only_s20_t999_g0_clip0: 0: 2836983, 0.00 -> 0.01; 1-19: 263380, 0.05 -> 0.07; 20-39: 60256, 0.29 -> 0.18; 40-59: 40867, 0.49 -> 0.24; 60-79: 29546, 0.69 -> 0.30; 80-100: 22768, 0.90 -> 0.36
+  calibration guidance_only_s20_t999_g0_clip1: 0: 2887130, 0.00 -> 0.01; 1-19: 220761, 0.06 -> 0.10; 20-39: 54289, 0.29 -> 0.18; 40-59: 34263, 0.49 -> 0.22; 60-79: 26022, 0.69 -> 0.26; 80-100: 31335, 0.92 -> 0.31
+  calibration baseline: 0: 2915671, 0.00 -> 0.01; 1-19: 200601, 0.05 -> 0.10; 20-39: 47997, 0.28 -> 0.17; 40-59: 26995, 0.49 -> 0.22; 60-79: 19669, 0.69 -> 0.27; 80-100: 42867, 0.95 -> 0.43
+  calibration random: 0: 403726, 0.00 -> 0.02; 1-19: 2841139, 0.03 -> 0.03; 20-39: 8172, 0.26 -> 0.24; 40-59: 363, 0.44 -> 0.38; 60-79: 342, 0.74 -> 0.76; 80-100: 58, 0.81 -> 0.71

@@ -1,0 +1,626 @@
+[
+ {
+  "index": 8,
+  "node_count": 19,
+  "edges": 33,
+  "graph_class": 0
+ },
+ {
+  "index": 19,
+  "node_count": 27,
+  "edges": 47,
+  "graph_class": 0
+ },
+ {
+  "index": 28,
+  "node_count": 53,
+  "edges": 114,
+  "graph_class": 0
+ },
+ {
+  "index": 43,
+  "node_count": 21,
+  "edges": 37,
+  "graph_class": 0
+ },
+ {
+  "index": 49,
+  "node_count": 39,
+  "edges": 68,
+  "graph_class": 0
+ },
+ {
+  "index": 88,
+  "node_count": 22,
+  "edges": 39,
+  "graph_class": 0
+ },
+ {
+  "index": 89,
+  "node_count": 25,
+  "edges": 44,
+  "graph_class": 0
+ },
+ {
+  "index": 92,
+  "node_count": 58,
+  "edges": 108,
+  "graph_class": 0
+ },
+ {
+  "index": 99,
+  "node_count": 33,
+  "edges": 78,
+  "graph_class": 0
+ },
+ {
+  "index": 103,
+  "node_count": 24,
+  "edges": 44,
+  "graph_class": 0
+ },
+ {
+  "index": 104,
+  "node_count": 38,
+  "edges": 75,
+  "graph_class": 0
+ },
+ {
+  "index": 108,
+  "node_count": 22,
+  "edges": 50,
+  "graph_class": 0
+ },
+ {
+  "index": 166,
+  "node_count": 11,
+  "edges": 21,
+  "graph_class": 0
+ },
+ {
+  "index": 171,
+  "node_count": 75,
+  "edges": 153,
+  "graph_class": 0
+ },
+ {
+  "index": 184,
+  "node_count": 57,
+  "edges": 123,
+  "graph_class": 0
+ },
+ {
+  "index": 193,
+  "node_count": 63,
+  "edges": 117,
+  "graph_class": 0
+ },
+ {
+  "index": 245,
+  "node_count": 33,
+  "edges": 66,
+  "graph_class": 0
+ },
+ {
+  "index": 248,
+  "node_count": 35,
+  "edges": 69,
+  "graph_class": 0
+ },
+ {
+  "index": 254,
+  "node_count": 50,
+  "edges": 116,
+  "graph_class": 0
+ },
+ {
+  "index": 264,
+  "node_count": 28,
+  "edges": 58,
+  "graph_class": 0
+ },
+ {
+  "index": 268,
+  "node_count": 31,
+  "edges": 57,
+  "graph_class": 0
+ },
+ {
+  "index": 276,
+  "node_count": 17,
+  "edges": 32,
+  "graph_class": 0
+ },
+ {
+  "index": 317,
+  "node_count": 30,
+  "edges": 61,
+  "graph_class": 0
+ },
+ {
+  "index": 320,
+  "node_count": 38,
+  "edges": 82,
+  "graph_class": 0
+ },
+ {
+  "index": 325,
+  "node_count": 50,
+  "edges": 102,
+  "graph_class": 0
+ },
+ {
+  "index": 341,
+  "node_count": 16,
+  "edges": 36,
+  "graph_class": 0
+ },
+ {
+  "index": 344,
+  "node_count": 18,
+  "edges": 39,
+  "graph_class": 0
+ },
+ {
+  "index": 355,
+  "node_count": 29,
+  "edges": 57,
+  "graph_class": 0
+ },
+ {
+  "index": 359,
+  "node_count": 38,
+  "edges": 88,
+  "graph_class": 0
+ },
+ {
+  "index": 390,
+  "node_count": 23,
+  "edges": 47,
+  "graph_class": 0
+ },
+ {
+  "index": 398,
+  "node_count": 74,
+  "edges": 153,
+  "graph_class": 0
+ },
+ {
+  "index": 423,
+  "node_count": 27,
+  "edges": 45,
+  "graph_class": 0
+ },
+ {
+  "index": 437,
+  "node_count": 96,
+  "edges": 183,
+  "graph_class": 0
+ },
+ {
+  "index": 460,
+  "node_count": 85,
+  "edges": 158,
+  "graph_class": 0
+ },
+ {
+  "index": 464,
+  "node_count": 24,
+  "edges": 50,
+  "graph_class": 0
+ },
+ {
+  "index": 467,
+  "node_count": 70,
+  "edges": 124,
+  "graph_class": 0
+ },
+ {
+  "index": 469,
+  "node_count": 35,
+  "edges": 70,
+  "graph_class": 0
+ },
+ {
+  "index": 470,
+  "node_count": 86,
+  "edges": 170,
+  "graph_class": 0
+ },
+ {
+  "index": 492,
+  "node_count": 50,
+  "edges": 103,
+  "graph_class": 0
+ },
+ {
+  "index": 504,
+  "node_count": 52,
+  "edges": 86,
+  "graph_class": 0
+ },
+ {
+  "index": 505,
+  "node_count": 9,
+  "edges": 16,
+  "graph_class": 0
+ },
+ {
+  "index": 514,
+  "node_count": 27,
+  "edges": 49,
+  "graph_class": 0
+ },
+ {
+  "index": 515,
+  "node_count": 36,
+  "edges": 61,
+  "graph_class": 0
+ },
+ {
+  "index": 531,
+  "node_count": 31,
+  "edges": 54,
+  "graph_class": 0
+ },
+ {
+  "index": 536,
+  "node_count": 24,
+  "edges": 41,
+  "graph_class": 0
+ },
+ {
+  "index": 549,
+  "node_count": 26,
+  "edges": 45,
+  "graph_class": 0
+ },
+ {
+  "index": 558,
+  "node_count": 16,
+  "edges": 28,
+  "graph_class": 0
+ },
+ {
+  "index": 570,
+  "node_count": 56,
+  "edges": 103,
+  "graph_class": 0
+ },
+ {
+  "index": 591,
+  "node_count": 22,
+  "edges": 41,
+  "graph_class": 0
+ },
+ {
+  "index": 598,
+  "node_count": 40,
+  "edges": 87,
+  "graph_class": 0
+ },
+ {
+  "index": 606,
+  "node_count": 7,
+  "edges": 12,
+  "graph_class": 0
+ },
+ {
+  "index": 608,
+  "node_count": 58,
+  "edges": 116,
+  "graph_class": 0
+ },
+ {
+  "index": 613,
+  "node_count": 14,
+  "edges": 23,
+  "graph_class": 0
+ },
+ {
+  "index": 615,
+  "node_count": 30,
+  "edges": 54,
+  "graph_class": 0
+ },
+ {
+  "index": 627,
+  "node_count": 20,
+  "edges": 37,
+  "graph_class": 0
+ },
+ {
+  "index": 647,
+  "node_count": 24,
+  "edges": 39,
+  "graph_class": 0
+ },
+ {
+  "index": 648,
+  "node_count": 70,
+  "edges": 137,
+  "graph_class": 0
+ },
+ {
+  "index": 654,
+  "node_count": 30,
+  "edges": 51,
+  "graph_class": 0
+ },
+ {
+  "index": 656,
+  "node_count": 87,
+  "edges": 150,
+  "graph_class": 0
+ },
+ {
+  "index": 662,
+  "node_count": 43,
+  "edges": 82,
+  "graph_class": 0
+ },
+ {
+  "index": 669,
+  "node_count": 14,
+  "edges": 27,
+  "graph_class": 1
+ },
+ {
+  "index": 672,
+  "node_count": 16,
+  "edges": 27,
+  "graph_class": 1
+ },
+ {
+  "index": 687,
+  "node_count": 9,
+  "edges": 17,
+  "graph_class": 1
+ },
+ {
+  "index": 703,
+  "node_count": 53,
+  "edges": 106,
+  "graph_class": 1
+ },
+ {
+  "index": 704,
+  "node_count": 13,
+  "edges": 22,
+  "graph_class": 1
+ },
+ {
+  "index": 713,
+  "node_count": 12,
+  "edges": 19,
+  "graph_class": 1
+ },
+ {
+  "index": 726,
+  "node_count": 5,
+  "edges": 9,
+  "graph_class": 1
+ },
+ {
+  "index": 750,
+  "node_count": 15,
+  "edges": 28,
+  "graph_class": 1
+ },
+ {
+  "index": 761,
+  "node_count": 39,
+  "edges": 71,
+  "graph_class": 1
+ },
+ {
+  "index": 767,
+  "node_count": 10,
+  "edges": 17,
+  "graph_class": 1
+ },
+ {
+  "index": 773,
+  "node_count": 22,
+  "edges": 40,
+  "graph_class": 1
+ },
+ {
+  "index": 785,
+  "node_count": 34,
+  "edges": 73,
+  "graph_class": 1
+ },
+ {
+  "index": 802,
+  "node_count": 52,
+  "edges": 98,
+  "graph_class": 1
+ },
+ {
+  "index": 806,
+  "node_count": 12,
+  "edges": 21,
+  "graph_class": 1
+ },
+ {
+  "index": 814,
+  "node_count": 11,
+  "edges": 21,
+  "graph_class": 1
+ },
+ {
+  "index": 826,
+  "node_count": 15,
+  "edges": 27,
+  "graph_class": 1
+ },
+ {
+  "index": 833,
+  "node_count": 20,
+  "edges": 35,
+  "graph_class": 1
+ },
+ {
+  "index": 842,
+  "node_count": 36,
+  "edges": 72,
+  "graph_class": 1
+ },
+ {
+  "index": 853,
+  "node_count": 16,
+  "edges": 30,
+  "graph_class": 1
+ },
+ {
+  "index": 861,
+  "node_count": 10,
+  "edges": 17,
+  "graph_class": 1
+ },
+ {
+  "index": 866,
+  "node_count": 8,
+  "edges": 15,
+  "graph_class": 1
+ },
+ {
+  "index": 884,
+  "node_count": 58,
+  "edges": 130,
+  "graph_class": 1
+ },
+ {
+  "index": 892,
+  "node_count": 8,
+  "edges": 15,
+  "graph_class": 1
+ },
+ {
+  "index": 893,
+  "node_count": 12,
+  "edges": 23,
+  "graph_class": 1
+ },
+ {
+  "index": 896,
+  "node_count": 8,
+  "edges": 15,
+  "graph_class": 1
+ },
+ {
+  "index": 905,
+  "node_count": 10,
+  "edges": 19,
+  "graph_class": 1
+ },
+ {
+  "index": 914,
+  "node_count": 53,
+  "edges": 104,
+  "graph_class": 1
+ },
+ {
+  "index": 926,
+  "node_count": 8,
+  "edges": 15,
+  "graph_class": 1
+ },
+ {
+  "index": 941,
+  "node_count": 22,
+  "edges": 41,
+  "graph_class": 1
+ },
+ {
+  "index": 948,
+  "node_count": 14,
+  "edges": 26,
+  "graph_class": 1
+ },
+ {
+  "index": 951,
+  "node_count": 12,
+  "edges": 23,
+  "graph_class": 1
+ },
+ {
+  "index": 978,
+  "node_count": 38,
+  "edges": 69,
+  "graph_class": 1
+ },
+ {
+  "index": 1007,
+  "node_count": 14,
+  "edges": 24,
+  "graph_class": 1
+ },
+ {
+  "index": 1011,
+  "node_count": 44,
+  "edges": 86,
+  "graph_class": 1
+ },
+ {
+  "index": 1026,
+  "node_count": 24,
+  "edges": 40,
+  "graph_class": 1
+ },
+ {
+  "index": 1054,
+  "node_count": 5,
+  "edges": 9,
+  "graph_class": 1
+ },
+ {
+  "index": 1059,
+  "node_count": 24,
+  "edges": 41,
+  "graph_class": 1
+ },
+ {
+  "index": 1061,
+  "node_count": 7,
+  "edges": 13,
+  "graph_class": 1
+ },
+ {
+  "index": 1063,
+  "node_count": 17,
+  "edges": 32,
+  "graph_class": 1
+ },
+ {
+  "index": 1084,
+  "node_count": 8,
+  "edges": 11,
+  "graph_class": 1
+ },
+ {
+  "index": 1092,
+  "node_count": 21,
+  "edges": 38,
+  "graph_class": 1
+ },
+ {
+  "index": 1094,
+  "node_count": 18,
+  "edges": 30,
+  "graph_class": 1
+ },
+ {
+  "index": 1096,
+  "node_count": 6,
+  "edges": 11,
+  "graph_class": 1
+ },
+ {
+  "index": 1112,
+  "node_count": 40,
+  "edges": 74,
+  "graph_class": 1
+ }
+]
