@@ -221,3 +221,23 @@ realism_series = 1                       # [NO SOURCE] MMD on the first repair o
 smoke_graphs = 4                         # --smoke: VALIDATION graphs only (never test graphs)
 smoke_series = 2
 disk_safety_factor = 2.0                 # [NO SOURCE] free space >= 2 x the size projected from the smoke run
+
+[guidance_pilot]
+# Guidance pilot (students 2026-12-07, fixed before the run; scripts/proteins_guidance_pilot.py). DEVELOPMENT work on
+# VALIDATION graphs only, done AFTER the first test results (Decision 17) were seen: a version chosen from it and run
+# on the test graphs again is a post-development evaluation, not an untouched test.
+# Same damaged graphs as the confirmation run (validation series 1-5, same batches and noise seeds per (series, batch)
+# for every setting); strength 0 is re-run on the same machine. PRIMARY comparison: return rate of the network with
+# guidance g minus the same network without guidance, next to diversity (excess similarity <= the project threshold
+# selection.excess_similarity_max, distinct repairs, by size group). Also reported, separately, for every strength:
+# network vs its noise-only twin at the same strength, and network vs encoder + randomness (baseline). All strengths
+# reported; the best one is NOT treated as proof.
+reference = "clamp_only_s20"
+network = "diffusion_mlp_L0_s20_t999_g0_clip0"     # the test run's primary
+twin = "guidance_only_s20_t999_g0_clip0"
+strengths = [0.0, 0.001, 0.01, 0.1]                  # repair.guidance_candidates (as SBM)
+first_series = 1                                     # = confirmation series
+series = 5
+baseline_temperature = 0.1                           # as test_run
+baseline_seed = 20261213                             # as test_run
+timing_graphs = 16                                   # --time: two batches of 8; the first is warm-up

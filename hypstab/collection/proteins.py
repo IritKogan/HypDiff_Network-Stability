@@ -268,6 +268,35 @@ class ProteinsTestRunSection:
 
 
 @dataclass(frozen=True)
+class ProteinsGuidancePilotSection:
+    """Guidance pilot on VALIDATION graphs (students 2026-12-07; scripts/proteins_guidance_pilot.py). The network and
+    its noise-only twin at every guidance strength (strength 0 re-run on the same machine), on the confirmation run's
+    damaged graphs (same series, batches and noise seeds). Development work AFTER the first test results were seen."""
+    reference: str                   # deterministic predictor (clamp); also the source of the baseline
+    network: str                     # the guidance-0 name of the diffusion setting; strengths replace its guidance
+    twin: str                        # the guidance-0 name of its noise-only twin
+    strengths: tuple[float, ...]     # must start with 0 (the unguided reference)
+    first_series: int
+    series: int
+    baseline_temperature: float
+    baseline_seed: int
+    timing_graphs: int               # --time: validation graphs (the first batch is warm-up, not timed)
+
+    def validate(self) -> None:
+        st = list(self.strengths)
+        if not st or st[0] != 0.0 or st != sorted(set(st)):
+            raise ConfigError("guidance_pilot.strengths must start with 0 and increase")
+        if self.first_series < 0 or self.series < 1 or self.timing_graphs < 2:
+            raise ConfigError("guidance_pilot: first_series >= 0, series >= 1, timing_graphs >= 2")
+        if self.baseline_temperature < 0 or self.baseline_seed < 0:
+            raise ConfigError("guidance_pilot: baseline_temperature and baseline_seed must be >= 0")
+
+    @property
+    def series_ids(self) -> tuple[int, ...]:
+        return tuple(range(self.first_series, self.first_series + self.series))
+
+
+@dataclass(frozen=True)
 class DenoiserBatchingSection:
     """Computation only (the loss and the one-step-per-epoch rule are unchanged): graphs sorted by size and cut
     into size_buckets groups, each padded only to its own largest graph (diffusion.train_generative_denoiser)."""
@@ -317,6 +346,7 @@ class ProteinsConfig:
     confirmation: ProteinsConfirmationSection
     diverse_baseline: ProteinsDiverseBaselineSection
     test_run: ProteinsTestRunSection
+    guidance_pilot: ProteinsGuidancePilotSection
 
     def validate(self) -> None:
         for f in fields(self):

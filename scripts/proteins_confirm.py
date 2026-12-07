@@ -127,7 +127,7 @@ def run(args) -> None:
 # --------------------------------------------------------------------------- analysis (CPU)
 
 
-LATER_SECTIONS = ("diverse_baseline", "test_run")   # sections added to the config after a run was saved
+LATER_SECTIONS = ("diverse_baseline", "test_run", "guidance_pilot")   # sections added to the config after a run was saved
 
 
 def load_saved_config(directory: Path, current: str | Path | None = None):
