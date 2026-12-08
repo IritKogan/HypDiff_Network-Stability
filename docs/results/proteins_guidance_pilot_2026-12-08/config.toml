@@ -1,0 +1,160 @@
+[run]
+name = "proteins"
+output_root = "artifacts/hypstab_runs"
+device = "auto"
+seed = 20261202
+
+[geometry]
+manifold = "poincare"
+curvature = 1.0
+
+[data]
+source_url = "https://raw.githubusercontent.com/weihua916/powerful-gnns/master/dataset.zip"
+archive_sha256 = "644254dd26f66ad41f47f55aed2d31c20e8884c63629e6bf605e0f82aad76e99"
+archive_member = "dataset/PROTEINS/PROTEINS.txt"
+cache_dir = "artifacts/datasets"
+max_nodes_exclusive = 100
+exclude_complete_graphs = true
+expected_total_graphs = 1113
+expected_kept_graphs = 1033
+
+[split]
+seed = 20261203
+train_graphs = 826
+validation_graphs = 103
+test_graphs = 104
+
+[features]
+mode = "laplacian_degree_tags"
+pe_dim = 8
+pe_augment = "sign"
+tag_count = 3
+
+[encoder]
+seed = 20261204
+dim = 256
+num_layers = 2
+activation = "relu"
+final_activation = "relu"
+dropout = 0.2
+bias = false
+max_epochs = 2000
+patience = 200
+learning_rate = 0.001
+weight_decay = 1e-05
+negatives_per_positive = 1
+edge_drop_mode = "none"
+edge_drop_fraction = 0.0
+edge_drop_loss = "dropped"
+adjacency_norm = "row"
+grad_clip_norm = 10.0
+
+[encoder_validation]
+hidden_fraction = 0.1
+
+[decoder]
+fermi_dirac_r = 2.0
+fermi_dirac_t = 1.0
+
+[encoder_sweep]
+feature_modes = ["laplacian_degree", "laplacian_degree_tags"]
+pe_dims = [2, 4, 8]
+replicates = 3
+finalists = 2
+
+[community]
+per_size_candidates = [5, 10, 20]
+fixed_candidates = [3]
+max_iter = 40
+frechet_steps = 100
+frechet_tol = 1e-09
+seed = 20261205
+
+[diffusion]
+timesteps = 1000
+radial_delta = 0.4
+angular_noise = "folded"
+clip_x0_candidates = [false, true]
+
+[denoiser]
+seed = 20261206
+architectures = ["attention", "mlp"]
+widths = [64, 128, 256, 128, 256, 128]
+attention_layers = [2]
+attention_heads = 4
+epochs = 10000
+learning_rate = 0.0001
+nonfinite_max_skips = 50
+
+[denoiser_batching]
+size_buckets = 8
+
+[perturbation]
+seed = 20261207
+damage_fractions = [0.3]
+series = 50
+attacks = ["random"]
+
+[repair]
+seed = 20261208
+reconstructions = 100
+t_star_candidates = [100, 250, 500, 750, 999]
+guidance_candidates = [0.0, 0.001, 0.01, 0.1]
+add_rule = "top_m"
+
+[selection]
+validation_graphs = 103
+series = 1
+damage_fraction = 0.3
+reconstructions = 100
+graphs_per_batch = 8
+excess_similarity_max = 0.6
+frequency_bins = [0, 1, 10, 50, 90]
+realism_repairs_per_graph = 1
+
+[confirmation]
+first_series = 1
+series = 5
+reference = "clamp_only_s20"
+networks = ["diffusion_mlp_L0_s20_t999_g0_clip1", "diffusion_mlp_L0_s20_t999_g0_clip0"]
+noise_twins = ["guidance_only_s20_t999_g0_clip1", "guidance_only_s20_t999_g0_clip0"]
+strata = 10
+sensitivity_strata = 50
+bootstrap = 2000
+bootstrap_seed = 20261209
+confidence = 0.95
+
+[diverse_baseline]
+tuning_graphs = 52
+split_seed = 20261210
+temperatures = [0.0, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0]
+noise_seed = 20261211
+calibration_bins = [0, 1, 20, 40, 60, 80]
+
+[test_run]
+reference = "clamp_only_s20"
+primary = "diffusion_mlp_L0_s20_t999_g0_clip0"
+consistency = ["diffusion_mlp_L0_s20_t999_g0_clip1"]
+noise_twins = ["guidance_only_s20_t999_g0_clip0", "guidance_only_s20_t999_g0_clip1"]
+damage_fractions = [0.1, 0.2, 0.3]
+series = 50
+series_per_file = 10
+seed = 20261212
+baseline_temperature = 0.1
+baseline_seed = 20261213
+random_seed = 20261214
+realism_series = 1
+smoke_graphs = 4
+smoke_series = 2
+disk_safety_factor = 2.0
+
+[guidance_pilot]
+reference = "clamp_only_s20"
+network = "diffusion_mlp_L0_s20_t999_g0_clip0"
+twin = "guidance_only_s20_t999_g0_clip0"
+strengths = [0.0, 0.001, 0.01, 0.1]
+first_series = 1
+series = 5
+baseline_temperature = 0.1
+baseline_seed = 20261213
+timing_graphs = 16

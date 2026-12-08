@@ -1,0 +1,130 @@
+GUIDANCE PILOT (validation; development after the first test results). a - b, 95% interval over graphs
+commits ['7db405271aef941663e098dd6ab62efef6093a5b']; config filled from current file: []
+
+== guidance 0: mean excess similarity 0.555 (meets threshold: True)
+  vs_twin (diffusion_mlp_L0_s20_t999_g0_clip0 - guidance_only_s20_t999_g0_clip0)
+    return_rate: +0.0423 [+0.0343, +0.0507]
+    frequency_auc: -0.0161 [-0.0243, -0.0082]
+    excess_similarity: +0.2019 [+0.1784, +0.2245]
+    distinct: -14.4583 [-18.0277, -11.0038]
+    stratified_auc: +0.0231 [+0.0104, +0.0360]
+  vs_baseline (diffusion_mlp_L0_s20_t999_g0_clip0 - baseline)
+    return_rate: -0.0152 [-0.0205, -0.0100]
+    frequency_auc: -0.0202 [-0.0263, -0.0134]
+    excess_similarity: +0.0037 [-0.0165, +0.0264]
+    distinct: +1.2330 [-0.0584, +2.5167]
+    stratified_auc: -0.0170 [-0.0341, +0.0016]
+
+== guidance 0.001: mean excess similarity 0.558 (meets threshold: True)
+  vs_unguided_PRIMARY (diffusion_mlp_L0_s20_t999_g0.001_clip0 - diffusion_mlp_L0_s20_t999_g0_clip0)
+    return_rate: +0.0001 [+0.0000, +0.0003]
+    frequency_auc: -0.0009 [-0.0017, -0.0002]
+    excess_similarity: +0.0034 [+0.0031, +0.0037]
+    distinct: -0.3087 [-0.4000, -0.2233]
+    stratified_auc: -0.0006 [-0.0020, +0.0008]
+  vs_twin (diffusion_mlp_L0_s20_t999_g0.001_clip0 - guidance_only_s20_t999_g0.001_clip0)
+    return_rate: +0.0433 [+0.0351, +0.0517]
+    frequency_auc: -0.0168 [-0.0249, -0.0091]
+    excess_similarity: +0.2048 [+0.1812, +0.2276]
+    distinct: -14.7359 [-18.3846, -11.2675]
+    stratified_auc: +0.0239 [+0.0110, +0.0374]
+  vs_baseline (diffusion_mlp_L0_s20_t999_g0.001_clip0 - baseline)
+    return_rate: -0.0150 [-0.0204, -0.0099]
+    frequency_auc: -0.0211 [-0.0272, -0.0143]
+    excess_similarity: +0.0071 [-0.0128, +0.0297]
+    distinct: +0.9243 [-0.3224, +2.1689]
+    stratified_auc: -0.0176 [-0.0351, +0.0013]
+
+== guidance 0.01: mean excess similarity 0.591 (meets threshold: True)
+  vs_unguided_PRIMARY (diffusion_mlp_L0_s20_t999_g0.01_clip0 - diffusion_mlp_L0_s20_t999_g0_clip0)
+    return_rate: +0.0005 [-0.0006, +0.0015]
+    frequency_auc: -0.0095 [-0.0122, -0.0071]
+    excess_similarity: +0.0362 [+0.0333, +0.0390]
+    distinct: -3.3165 [-4.0408, -2.6213]
+    stratified_auc: -0.0107 [-0.0239, -0.0030]
+  vs_twin (diffusion_mlp_L0_s20_t999_g0.01_clip0 - guidance_only_s20_t999_g0.01_clip0)
+    return_rate: +0.0520 [+0.0431, +0.0614]
+    frequency_auc: -0.0175 [-0.0255, -0.0094]
+    excess_similarity: +0.2323 [+0.2086, +0.2546]
+    distinct: -17.4621 [-21.4854, -13.6736]
+    stratified_auc: +0.0351 [+0.0181, +0.0498]
+  vs_baseline (diffusion_mlp_L0_s20_t999_g0.01_clip0 - baseline)
+    return_rate: -0.0147 [-0.0203, -0.0093]
+    frequency_auc: -0.0297 [-0.0354, -0.0234]
+    excess_similarity: +0.0399 [+0.0211, +0.0608]
+    distinct: -2.0835 [-3.2448, -0.9338]
+    stratified_auc: -0.0277 [-0.0423, -0.0126]
+
+== guidance 0.1: mean excess similarity 0.873 (meets threshold: False)
+  vs_unguided_PRIMARY (diffusion_mlp_L0_s20_t999_g0.1_clip0 - diffusion_mlp_L0_s20_t999_g0_clip0)
+    return_rate: -0.0014 [-0.0114, +0.0080]
+    frequency_auc: -0.0791 [-0.0865, -0.0714]
+    excess_similarity: +0.3180 [+0.2904, +0.3445]
+    distinct: -54.5883 [-60.1031, -48.7227]
+    stratified_auc: -0.0283 [-0.0444, -0.0160]
+  vs_twin (diffusion_mlp_L0_s20_t999_g0.1_clip0 - guidance_only_s20_t999_g0.1_clip0)
+    return_rate: +0.0923 [+0.0753, +0.1089]
+    frequency_auc: -0.0155 [-0.0263, -0.0057]
+    excess_similarity: +0.2618 [+0.2441, +0.2780]
+    distinct: -54.4175 [-59.7774, -48.5472]
+    stratified_auc: +0.0628 [+0.0317, +0.0847]
+  vs_baseline (diffusion_mlp_L0_s20_t999_g0.1_clip0 - baseline)
+    return_rate: -0.0166 [-0.0291, -0.0054]
+    frequency_auc: -0.0993 [-0.1088, -0.0897]
+    excess_similarity: +0.3217 [+0.2915, +0.3544]
+    distinct: -53.3553 [-58.7379, -47.7490]
+    stratified_auc: -0.0453 [-0.0609, -0.0301]
+
+== means by size group
+  [all] clamp_only_s20: return_rate 0.371, frequency_auc 0.650, excess_similarity 1.000, distinct 1.000
+  [all] diffusion_mlp_L0_s20_t999_g0_clip0: return_rate 0.341, frequency_auc 0.732, excess_similarity 0.555, distinct 71.996
+  [all] diffusion_mlp_L0_s20_t999_g0.001_clip0: return_rate 0.341, frequency_auc 0.731, excess_similarity 0.558, distinct 71.687
+  [all] diffusion_mlp_L0_s20_t999_g0.01_clip0: return_rate 0.341, frequency_auc 0.722, excess_similarity 0.591, distinct 68.680
+  [all] diffusion_mlp_L0_s20_t999_g0.1_clip0: return_rate 0.339, frequency_auc 0.653, excess_similarity 0.873, distinct 17.408
+  [all] guidance_only_s20_t999_g0_clip0: return_rate 0.299, frequency_auc 0.748, excess_similarity 0.353, distinct 86.454
+  [all] guidance_only_s20_t999_g0.001_clip0: return_rate 0.298, frequency_auc 0.748, excess_similarity 0.354, distinct 86.423
+  [all] guidance_only_s20_t999_g0.01_clip0: return_rate 0.289, frequency_auc 0.740, excess_similarity 0.359, distinct 86.142
+  [all] guidance_only_s20_t999_g0.1_clip0: return_rate 0.247, frequency_auc 0.668, excess_similarity 0.611, distinct 71.825
+  [all] baseline: return_rate 0.356, frequency_auc 0.752, excess_similarity 0.551, distinct 70.763
+  [small (<= 17 nodes)] clamp_only_s20: return_rate 0.518, frequency_auc 0.684, excess_similarity 1.000, distinct 1.000
+  [small (<= 17 nodes)] diffusion_mlp_L0_s20_t999_g0_clip0: return_rate 0.488, frequency_auc 0.738, excess_similarity 0.661, distinct 29.033
+  [small (<= 17 nodes)] diffusion_mlp_L0_s20_t999_g0.001_clip0: return_rate 0.488, frequency_auc 0.737, excess_similarity 0.665, distinct 28.433
+  [small (<= 17 nodes)] diffusion_mlp_L0_s20_t999_g0.01_clip0: return_rate 0.488, frequency_auc 0.729, excess_similarity 0.688, distinct 24.200
+  [small (<= 17 nodes)] diffusion_mlp_L0_s20_t999_g0.1_clip0: return_rate 0.471, frequency_auc 0.671, excess_similarity 0.854, distinct 4.083
+  [small (<= 17 nodes)] guidance_only_s20_t999_g0_clip0: return_rate 0.437, frequency_auc 0.760, excess_similarity 0.408, distinct 61.644
+  [small (<= 17 nodes)] guidance_only_s20_t999_g0.001_clip0: return_rate 0.436, frequency_auc 0.759, excess_similarity 0.409, distinct 61.572
+  [small (<= 17 nodes)] guidance_only_s20_t999_g0.01_clip0: return_rate 0.429, frequency_auc 0.749, excess_similarity 0.419, distinct 60.728
+  [small (<= 17 nodes)] guidance_only_s20_t999_g0.1_clip0: return_rate 0.387, frequency_auc 0.690, excess_similarity 0.626, distinct 30.961
+  [small (<= 17 nodes)] baseline: return_rate 0.508, frequency_auc 0.756, excess_similarity 0.620, distinct 28.456
+  [medium (17 < n <= 34)] clamp_only_s20: return_rate 0.335, frequency_auc 0.649, excess_similarity 1.000, distinct 1.000
+  [medium (17 < n <= 34)] diffusion_mlp_L0_s20_t999_g0_clip0: return_rate 0.302, frequency_auc 0.744, excess_similarity 0.548, distinct 91.450
+  [medium (17 < n <= 34)] diffusion_mlp_L0_s20_t999_g0.001_clip0: return_rate 0.303, frequency_auc 0.743, excess_similarity 0.552, distinct 91.200
+  [medium (17 < n <= 34)] diffusion_mlp_L0_s20_t999_g0.01_clip0: return_rate 0.304, frequency_auc 0.734, excess_similarity 0.591, distinct 87.217
+  [medium (17 < n <= 34)] diffusion_mlp_L0_s20_t999_g0.1_clip0: return_rate 0.310, frequency_auc 0.662, excess_similarity 0.885, distinct 11.278
+  [medium (17 < n <= 34)] guidance_only_s20_t999_g0_clip0: return_rate 0.258, frequency_auc 0.762, excess_similarity 0.289, distinct 99.694
+  [medium (17 < n <= 34)] guidance_only_s20_t999_g0.001_clip0: return_rate 0.257, frequency_auc 0.762, excess_similarity 0.290, distinct 99.689
+  [medium (17 < n <= 34)] guidance_only_s20_t999_g0.01_clip0: return_rate 0.245, frequency_auc 0.752, excess_similarity 0.297, distinct 99.694
+  [medium (17 < n <= 34)] guidance_only_s20_t999_g0.1_clip0: return_rate 0.194, frequency_auc 0.664, excess_similarity 0.599, distinct 88.806
+  [medium (17 < n <= 34)] baseline: return_rate 0.322, frequency_auc 0.758, excess_similarity 0.604, distinct 88.472
+  [large (> 34 nodes)] clamp_only_s20: return_rate 0.243, frequency_auc 0.613, excess_similarity 1.000, distinct 1.000
+  [large (> 34 nodes)] diffusion_mlp_L0_s20_t999_g0_clip0: return_rate 0.215, frequency_auc 0.710, excess_similarity 0.440, distinct 99.297
+  [large (> 34 nodes)] diffusion_mlp_L0_s20_t999_g0.001_clip0: return_rate 0.215, frequency_auc 0.709, excess_similarity 0.443, distinct 99.258
+  [large (> 34 nodes)] diffusion_mlp_L0_s20_t999_g0.01_clip0: return_rate 0.215, frequency_auc 0.700, excess_similarity 0.480, distinct 98.806
+  [large (> 34 nodes)] diffusion_mlp_L0_s20_t999_g0.1_clip0: return_rate 0.221, frequency_auc 0.620, excess_similarity 0.881, distinct 40.000
+  [large (> 34 nodes)] guidance_only_s20_t999_g0_clip0: return_rate 0.185, frequency_auc 0.717, excess_similarity 0.364, distinct 99.890
+  [large (> 34 nodes)] guidance_only_s20_t999_g0.001_clip0: return_rate 0.185, frequency_auc 0.717, excess_similarity 0.364, distinct 99.877
+  [large (> 34 nodes)] guidance_only_s20_t999_g0.01_clip0: return_rate 0.179, frequency_auc 0.714, excess_similarity 0.362, distinct 99.916
+  [large (> 34 nodes)] guidance_only_s20_t999_g0.1_clip0: return_rate 0.146, frequency_auc 0.648, excess_similarity 0.608, distinct 99.561
+  [large (> 34 nodes)] baseline: return_rate 0.220, frequency_auc 0.740, excess_similarity 0.411, distinct 99.329
+
+== MMD (first repair of every damaged graph)
+  clamp_only_s20: mmd_degree 0.0348, mmd_clustering 0.0395, mmd_spectre 0.0304
+  diffusion_mlp_L0_s20_t999_g0_clip0: mmd_degree 0.0445, mmd_clustering 0.0384, mmd_spectre 0.0266
+  diffusion_mlp_L0_s20_t999_g0.001_clip0: mmd_degree 0.0446, mmd_clustering 0.0383, mmd_spectre 0.0267
+  diffusion_mlp_L0_s20_t999_g0.01_clip0: mmd_degree 0.0461, mmd_clustering 0.0390, mmd_spectre 0.0278
+  diffusion_mlp_L0_s20_t999_g0.1_clip0: mmd_degree 0.0529, mmd_clustering 0.0402, mmd_spectre 0.0326
+  guidance_only_s20_t999_g0_clip0: mmd_degree 0.0568, mmd_clustering 0.0367, mmd_spectre 0.0224
+  guidance_only_s20_t999_g0.001_clip0: mmd_degree 0.0578, mmd_clustering 0.0367, mmd_spectre 0.0229
+  guidance_only_s20_t999_g0.01_clip0: mmd_degree 0.0632, mmd_clustering 0.0374, mmd_spectre 0.0235
+  guidance_only_s20_t999_g0.1_clip0: mmd_degree 0.1000, mmd_clustering 0.0397, mmd_spectre 0.0273
+  baseline: mmd_degree 0.0349, mmd_clustering 0.0360, mmd_spectre 0.0248
