@@ -130,13 +130,13 @@ def tag_one_hot(node_tags: np.ndarray, tag_count: int) -> np.ndarray:
     return np.eye(tag_count)[tags]
 
 
-CENTRE_DISTANCE_COLUMNS = 3     # distance from the ego centre: 0 | 1 | "2, further, or not connected"
+CENTRE_DISTANCE_COLUMNS = 3     # distance from the ego centre: 0 | 1 | "2 or more, or not connected"
 
 
 def centre_distance_one_hot(visible_edges: np.ndarray, node_count: int, centre: int) -> np.ndarray:
     """(n, 3) one-hot of each node's hop distance from the ego centre IN THE VISIBLE GRAPH (Cora ego collection,
-    students 2026-12-09): column 0 = the centre, 1 = a neighbour of the centre, 2 = everything else, i.e. distance 2,
-    distance > 2 or no path to the centre at all. Why one shared last column: training graphs are complete 2-hop ego
+    students 2026-12-09): column 0 = the centre, 1 = a neighbour of the centre, 2 = "distance 2 or more, or not
+    connected to the centre" (NOT simply "distance 2": far / disconnected nodes share it; information is lost). Why one shared last column: training graphs are complete 2-hop ego
     networks, where every node is at distance <= 2; distance > 2 / no path appears only once edges are hidden or
     removed, so a column of its own would never be seen in training (an untrained weight). [Claude's choice]"""
     if not 0 <= centre < node_count:

@@ -17,8 +17,10 @@ The split file must come from scripts/cora_ego_split.py with the same [ego] / [s
 against the config.toml saved next to it) and must pass the leakage audit again.
 
 Saves in the run directory: config.toml, run_info.json, split_check.json (split file SHA-256, graph counts, audit),
-references.json (common neighbours, Adamic-Adar, spectral on the same pairs, per share), variants/<name>/{encoder.pt,
-history.json, result.json} (result.json = done marker), sweep_summary.csv, sweep_overview.json.
+references.json (common neighbours, Adamic-Adar, spectral, centre on the same pairs, per share), variants/<name>/
+{encoder.pt, history.json, pair_scores.npz, result.json} (result.json = done marker), sweep_summary.csv,
+sweep_overview.json (per variant: mean / min / max over replicates; "bootstrap": graph-level 95% intervals of every
+AUC and of every variant's paired difference to spectral and to centre, per share).
 --smoke: 40 train / 10 validation graphs, 5 epochs, pe_dims [2], 2 replicates for 1 finalist (3 trainings).
 """
 
@@ -41,10 +43,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from hypstab.collection.cora_ego import (  # noqa: E402
-    assert_no_leakage, cora_ego_config_from_dict, cora_ego_config_to_toml, encoder_auc, load_split,
+    REFERENCE_NAMES, assert_no_leakage, bootstrap_aucs, cora_ego_config_from_dict, cora_ego_config_to_toml,
+    encoder_pair_scores, load_pair_scores, load_split, pooled_auc, reference_pair_scores, save_pair_scores,
     to_collection_graphs, variant_config, variant_name)
 from hypstab.collection.encoder import train_collection_encoder  # noqa: E402
-from hypstab.collection.proteins import choose_finalists, proteins_reference_aucs  # noqa: E402
+from hypstab.collection.proteins import choose_finalists  # noqa: E402
 from hypstab.runinfo import resolve_device, run_info, seed_everything  # noqa: E402
 from scripts.collection_encoder import apply_overrides  # noqa: E402
 
@@ -138,7 +141,9 @@ def main(argv: list[str] | None = None) -> dict:
 
     ev = config.encoder_validation
     fractions = [ev.hidden_fraction] + list(ev.report_fractions)
-    references = {str(f): proteins_reference_aucs(validation, f, ev.task_seed) for f in fractions}
+    reference_scores = {f: reference_pair_scores(validation, f, ev.task_seed) for f in fractions}
+    references = {str(f): {name: pooled_auc(reference_scores[f][name]) for name in REFERENCE_NAMES}
+                  for f in fractions}
     (run_dir / "references.json").write_text(json.dumps(references, indent=2), encoding="utf-8")
     print(f"[sweep] references {references}", flush=True)
 
@@ -161,8 +166,10 @@ def main(argv: list[str] | None = None) -> dict:
                "encoder_seed": cfg.encoder.seed, "best_val_auc": result.history["best_val_auc"],
                "best_epoch": result.history["best_epoch"], "epochs_run": result.history["epochs_run"],
                "seconds": round(time.time() - start, 1)}
+        scores = {f: encoder_pair_scores(result.model, validation, f, ev.task_seed, cfg, device) for f in fractions}
+        save_pair_scores(out / "pair_scores.npz", scores)
         for fraction in fractions:
-            row[f"auc_{fraction}"] = encoder_auc(result.model, validation, fraction, ev.task_seed, cfg, device)
+            row[f"auc_{fraction}"] = pooled_auc(scores[fraction])
         done.write_text(json.dumps(row, indent=2), encoding="utf-8")
         print(f"[sweep] {name}: " + ", ".join(f"AUC {f:.0%} {row[f'auc_{f}']:.4f}" for f in fractions)
               + f" (best epoch {row['best_epoch']}, {row['seconds']} s)", flush=True)
@@ -183,6 +190,14 @@ def main(argv: list[str] | None = None) -> dict:
         writer.writeheader()
         writer.writerows(rows)
     result = overview(rows, references, finalists, fractions)
+    sweep_cfg = config.encoder_sweep
+    result["bootstrap"] = {}
+    for fraction in fractions:
+        methods = {row["variant"]: load_pair_scores(run_dir / "variants" / row["variant"] / "pair_scores.npz",
+                                                    [fraction])[fraction] for row in rows}
+        methods.update(reference_scores[fraction])
+        result["bootstrap"][str(fraction)] = bootstrap_aucs(methods, ("spectral", "centre"),
+                                                            sweep_cfg.bootstrap_samples, sweep_cfg.bootstrap_seed)
     (run_dir / "sweep_overview.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"[sweep] best by mean (primary {fractions[0]:.0%}) {result['best_by_mean_primary']}", flush=True)
     if args.zip:

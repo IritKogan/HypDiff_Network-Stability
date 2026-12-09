@@ -378,6 +378,10 @@ def test_sweep_smoke_on_a_toy_split(tmp_path):
     rows = list((tmp_path / "run" / "variants").iterdir())
     assert len(rows) == 3                                       # 2 modes x pe 2, + 1 replicate of the finalist
     assert set(result["references"]) == {"0.3", "0.1"}
+    assert set(result["references"]["0.3"]) == {"common_neighbours", "adamic_adar", "spectral", "centre"}
+    boot = result["bootstrap"]["0.3"]
+    assert {"lap_pe2_r0", "lap_centre_pe2_r0", "centre", "spectral"} <= set(boot["auc"])
+    assert "lap_centre_pe2_r0 - centre" in boot["difference"] and boot["graphs"] == 10           # --smoke keeps 10 validation graphs
     for variant in result["variants"]:
         assert set(variant) >= {"auc_0.3", "auc_0.1"}
     check = json.loads((tmp_path / "run" / "split_check.json").read_text())
@@ -398,3 +402,51 @@ def test_sweep_refuses_a_split_with_other_settings(tmp_path):
     (tmp_path / "config.toml").write_text(cora_ego_config_to_toml(other), encoding="utf-8")
     with pytest.raises(SystemExit):
         sweep.load_checked_split(tmp_path / "ego_split.npz", CONFIG)
+
+
+def test_centre_reference_and_tie_rule_by_hand():
+    # star around centre 0 (0-1, 0-2, 0-3) + 3-4; hide everything that the task hides; check the centre score
+    g = cora_ego.EgoCollectionGraph(index=0, node_count=5, edges=np.array([[0, 1], [0, 2], [0, 3], [3, 4]]),
+                                    centre=0)
+    ref = cora_ego.reference_pair_scores([g], 0.5, task_seed=7)
+    from hypstab.collection.encoder import validation_task
+
+    _, hidden, negatives = validation_task(g, 0.5, 7)
+    pos, neg = ref["centre"][0]
+    assert pos.tolist() == [1.0 if 0 in p else 0.0 for p in hidden.tolist()]
+    assert neg.tolist() == [1.0 if 0 in p else 0.0 for p in negatives.tolist()]
+    # ties count one half: P(pos > neg) + 0.5 P(tie)
+    expected = np.mean([(a > b) + 0.5 * (a == b) for a in pos for b in neg])
+    assert cora_ego.pooled_auc(ref["centre"]) == pytest.approx(expected)
+
+
+def test_reference_scores_match_the_proteins_references():
+    from hypstab.collection.proteins import proteins_reference_aucs
+
+    n, edges = toy_graph()
+    split = split_ego_networks(n, edges, EGO, EgoSplitSection(seed=3, test_graphs=6, validation_graphs=4))
+    graphs = cora_ego.to_collection_graphs(split.train[:30])
+    ours = cora_ego.reference_pair_scores(graphs, 0.3, task_seed=5)
+    theirs = proteins_reference_aucs(graphs, 0.3, 5)
+    for name in ("common_neighbours", "adamic_adar", "spectral"):
+        assert cora_ego.pooled_auc(ours[name]) == pytest.approx(theirs[name])
+
+
+def test_bootstrap_by_hand_and_paired():
+    perfect = [(np.array([1.0]), np.array([0.0])), (np.array([1.0]), np.array([0.0]))]
+    chance = [(np.array([0.5]), np.array([0.5])), (np.array([0.5]), np.array([0.5]))]
+    out = cora_ego.bootstrap_aucs({"a": perfect, "b": chance}, ("b",), samples=200, seed=0)
+    assert out["auc"]["a"] == {"value": 1.0, "ci95": [1.0, 1.0]}
+    assert out["auc"]["b"]["value"] == 0.5
+    assert out["difference"]["a - b"] == {"value": 0.5, "ci95": [0.5, 0.5]}
+    assert "b - b" not in out["difference"]
+
+
+def test_pair_scores_round_trip(tmp_path):
+    scores = {0.3: [(np.array([1.0, 2.0]), np.array([0.5])), (np.array([3.0]), np.array([0.1, 0.2]))],
+              0.1: [(np.array([4.0]), np.array([0.0])), (np.array([5.0]), np.array([1.0]))]}
+    cora_ego.save_pair_scores(tmp_path / "s.npz", scores)
+    again = cora_ego.load_pair_scores(tmp_path / "s.npz", [0.3, 0.1])
+    for f in scores:
+        for (a, b), (c, d) in zip(scores[f], again[f]):
+            assert np.array_equal(a, c) and np.array_equal(b, d)

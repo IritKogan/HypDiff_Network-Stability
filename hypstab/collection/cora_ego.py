@@ -115,8 +115,12 @@ class CoraEgoEncoderSweepSection:
     pe_dims: tuple[int, ...]
     replicates: int
     finalists: int
+    bootstrap_samples: int       # graph-level bootstrap of the validation AUCs (uncertainty, reported)
+    bootstrap_seed: int
 
     def validate(self) -> None:
+        if self.bootstrap_samples < 100 or self.bootstrap_seed < 0:
+            raise ConfigError("encoder_sweep.bootstrap_samples must be >= 100 and bootstrap_seed >= 0")
         if not self.feature_modes or not self.pe_dims:
             raise ConfigError("encoder_sweep.feature_modes and pe_dims must not be empty")
         if len(set(self.feature_modes)) != len(self.feature_modes) or len(set(self.pe_dims)) != len(self.pe_dims):
@@ -464,23 +468,121 @@ def variant_name(mode: str, pe_dim: int, replicate: int) -> str:
     return f"{short}_pe{pe_dim}_r{replicate}"
 
 
-def encoder_auc(model, graphs: list[EgoCollectionGraph], hidden_fraction: float, task_seed: int,
-                config: CoraEgoConfig, device) -> float:
-    """Pooled AUC of hidden edges vs the same number of non-edges, features from the visible edges only (the same
-    task as early stopping: encoder.validation_task)."""
+PairScores = list[tuple[np.ndarray, np.ndarray]]     # per graph: (scores of hidden edges, scores of non-edges)
+
+REFERENCE_NAMES = ("common_neighbours", "adamic_adar", "spectral", "centre")
+
+
+def encoder_pair_scores(model, graphs: list[EgoCollectionGraph], hidden_fraction: float, task_seed: int,
+                        config: CoraEgoConfig, device) -> PairScores:
+    """Decoder logits of the hidden edges and of the non-edges, per graph; features and adjacency from the visible
+    edges only (the same task as early stopping: encoder.validation_task)."""
     import torch
 
     from hypstab.collection.encoder import build_batch, validation_task
-    from hypstab.training.autoencoder import validation_auc
 
     tasks = [validation_task(g, hidden_fraction, task_seed) for g in graphs]
     batch = build_batch(graphs, [t[0] for t in tasks], config.features.mode, config.encoder.adjacency_norm, device,
                         config.features.pe_dim, config.features.tag_count)
-    pos = torch.as_tensor(np.concatenate([batch.global_pairs(i, t[1]) for i, t in enumerate(tasks)]), device=device)
-    neg = torch.as_tensor(np.concatenate([batch.global_pairs(i, t[2]) for i, t in enumerate(tasks)]), device=device)
     model.eval()
+    out: PairScores = []
     with torch.no_grad():
-        return float(validation_auc(model, model.encode(batch.features, batch.adjacency), pos, neg))
+        embeddings = model.encode(batch.features, batch.adjacency)
+        for i, (_, hidden, negatives) in enumerate(tasks):
+            scores = [model.edge_logits(embeddings, torch.as_tensor(batch.global_pairs(i, p), device=device))
+                      .cpu().numpy().astype(np.float64) for p in (hidden, negatives)]
+            out.append((scores[0], scores[1]))
+    return out
+
+
+def reference_pair_scores(graphs: list[EgoCollectionGraph], hidden_fraction: float, task_seed: int,
+                          spectral_dim: int = 4) -> dict[str, PairScores]:
+    """Simple scores on the SAME pairs as the encoder, from the visible edges only (never model inputs):
+    common neighbours, Adamic-Adar, spectral (cosine of eigenvectors 2 .. spectral_dim + 1, zero-padded; as PROTEINS)
+    and "centre" [students 2026-12-09 19:13] = 1 if one end of the pair is the ego centre, else 0 - the rule "a node
+    that lost its edge was attached to the centre", against which the centre-distance features are judged. Its many
+    tied scores are handled by the AUC's tie rule (a tie counts one half: hypstab.metrics.roc_auc), never by node
+    order."""
+    from hypstab.collection.data import padded_laplacian_eigenvectors
+    from hypstab.collection.encoder import validation_task
+
+    out: dict[str, PairScores] = {name: [] for name in REFERENCE_NAMES}
+    for graph in graphs:
+        visible, hidden, negatives = validation_task(graph, hidden_fraction, task_seed)
+        n = graph.node_count
+        adjacency = np.zeros((n, n))
+        adjacency[visible[:, 0], visible[:, 1]] = adjacency[visible[:, 1], visible[:, 0]] = 1.0
+        degree = adjacency.sum(axis=1)
+        weight = np.where(degree > 1, 1.0 / np.log(np.maximum(degree, 2.0)), 0.0)
+        spectral = padded_laplacian_eigenvectors(visible, n, spectral_dim)
+        spectral = spectral / (np.linalg.norm(spectral, axis=1, keepdims=True) + 1e-12)
+        is_centre = (np.arange(n) == graph.centre).astype(float)
+        matrices = {"common_neighbours": adjacency @ adjacency,
+                    "adamic_adar": adjacency @ (weight[:, None] * adjacency),
+                    "spectral": spectral @ spectral.T,
+                    "centre": np.maximum(is_centre[:, None], is_centre[None, :])}
+        for name in REFERENCE_NAMES:
+            m = matrices[name]
+            out[name].append((m[hidden[:, 0], hidden[:, 1]], m[negatives[:, 0], negatives[:, 1]]))
+    return out
+
+
+def save_pair_scores(path: str | Path, by_fraction: dict[float, PairScores]) -> None:
+    arrays = {}
+    for fraction, scores in by_fraction.items():
+        for kind, k in (("hidden", 0), ("non_edges", 1)):
+            arrays[f"{fraction}_{kind}"] = np.concatenate([s[k] for s in scores])
+            arrays[f"{fraction}_{kind}_offsets"] = np.cumsum([0] + [len(s[k]) for s in scores]).astype(np.int64)
+    np.savez_compressed(path, **arrays)
+
+
+def load_pair_scores(path: str | Path, fractions) -> dict[float, PairScores]:
+    out = {}
+    with np.load(path, allow_pickle=False) as data:
+        for fraction in fractions:
+            parts = []
+            for kind in ("hidden", "non_edges"):
+                values, offsets = data[f"{fraction}_{kind}"], data[f"{fraction}_{kind}_offsets"]
+                parts.append([values[offsets[i]:offsets[i + 1]] for i in range(len(offsets) - 1)])
+            out[fraction] = list(zip(parts[0], parts[1]))
+    return out
+
+
+def pooled_auc(scores: PairScores, graphs: np.ndarray | None = None) -> float:
+    """AUC of all hidden edges vs all non-edges pooled over graphs (optionally a resample of graph positions)."""
+    from hypstab.metrics import roc_auc
+
+    picks = range(len(scores)) if graphs is None else graphs
+    return roc_auc(np.concatenate([scores[i][0] for i in picks]), np.concatenate([scores[i][1] for i in picks]))
+
+
+def bootstrap_aucs(methods: dict[str, PairScores], compare_to: tuple[str, ...], samples: int,
+                   seed: int) -> dict[str, Any]:
+    """Graph-level bootstrap (all methods on the SAME resamples of validation graphs): per method the pooled AUC with
+    a 95% percentile interval, and per method the paired difference to each method in `compare_to`.
+    Caveat: validation graphs may share nodes, so they are not fully independent; the interval is optimistic."""
+    names = list(methods)
+    graph_count = len(next(iter(methods.values())))
+    rng = np.random.default_rng(seed)
+    draws = {name: np.empty(samples) for name in names}
+    for b in range(samples):
+        picks = rng.integers(0, graph_count, size=graph_count)
+        for name in names:
+            draws[name][b] = pooled_auc(methods[name], picks)
+
+    def interval(values):
+        lo, hi = np.quantile(values, [0.025, 0.975])
+        return [float(lo), float(hi)]
+
+    out: dict[str, Any] = {"samples": samples, "graphs": graph_count, "auc": {}, "difference": {}}
+    for name in names:
+        out["auc"][name] = {"value": pooled_auc(methods[name]), "ci95": interval(draws[name])}
+        for other in compare_to:
+            if other != name and other in methods:
+                diff = draws[name] - draws[other]
+                out["difference"][f"{name} - {other}"] = {
+                    "value": out["auc"][name]["value"] - pooled_auc(methods[other]), "ci95": interval(diff)}
+    return out
 
 
 # --------------------------------------------------------------------------- saving

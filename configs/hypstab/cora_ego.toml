@@ -46,7 +46,8 @@ curvature = 1.0                          # [paper] c = 1 fixed
 # damaged graph at repair). Candidates (students 2026-12-09 19:01), compared by [encoder_sweep]:
 # "laplacian_degree" = [U_k, (degree + 1) / n] (as PROTEINS without node tags; Dwivedi et al. 2020; no HypDiff source);
 # "laplacian_degree_centre" = the same + one-hot distance from the ego centre in the visible graph, 3 columns:
-#   0 = the centre, 1 = neighbour of the centre, 2 = distance 2, further, or no path to the centre
+#   0 = the centre, 1 = neighbour of the centre, last = "distance 2 or more, or not connected to the centre"
+#   (NOT "distance 2": after hiding / removing edges it also holds far and disconnected nodes; information is lost)
 #   (one shared column: training graphs are complete 2-hop ego networks, so "further / no path" never occurs in
 #   training and a column of its own would never be trained) [Claude's proposal, NO SOURCE].
 # Graphs with n <= pe_dim: the missing eigenvectors are ZERO columns (as PROTEINS).
@@ -91,9 +92,15 @@ fermi_dirac_t = 1.0
 [encoder_sweep]
 # Encoder only (no diffusion). Two stages as PROTEINS: every variant once, then replicates 1 .. replicates - 1 for
 # the `finalists` best. Choice = best mean primary AUC over a finalist's replicates. Compared with common neighbours,
-# Adamic-Adar and spectral (no learning) on the same pairs; NOT beating spectral is examined, not an automatic stop
-# [students 2026-12-09 19:01].
+# Adamic-Adar, spectral (no learning) and "centre" (1 if the pair touches the ego centre, else 0; ties count one half
+# in the AUC) [students 2026-12-09 19:13], all on the same pairs; NOT beating a reference is examined, not an
+# automatic stop [students 2026-12-09 19:01]. Ties in a later top-m repair step: to be fixed with that stage.
 feature_modes = ["laplacian_degree", "laplacian_degree_centre"]
 pe_dims = [2, 4, 8]                      # [as PROTEINS; NO SOURCE] graphs have 5-20 nodes (pe 8: zeros for n <= 8)
 replicates = 3                           # [as PROTEINS]
 finalists = 2
+# Uncertainty [students 2026-12-09 19:13: report intervals, do not fix a noise level in advance]: graph-level
+# bootstrap of the validation graphs, the same resamples for every method; 95% percentile intervals of each AUC and
+# of each variant's paired difference to spectral and to "centre". Validation graphs can share nodes -> optimistic.
+bootstrap_samples = 2000                 # as the PROTEINS analyses
+bootstrap_seed = 20261214
