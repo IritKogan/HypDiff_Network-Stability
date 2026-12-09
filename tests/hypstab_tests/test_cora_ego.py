@@ -692,3 +692,25 @@ def test_denoiser_script_smoke_on_a_toy_split(tmp_path):
     assert len(holdout["holdout"]) == 4 and not set(holdout["fit"]) & set(holdout["holdout"])   # 10% of 40
     again = den.main(common)                                     # resume: nothing is trained again
     assert again == summary
+
+
+def test_resume_loads_the_checkpoint_on_the_cpu(tmp_path, monkeypatch):
+    """Regression (GTX 1660 Ti, 2026-12-10): loading with map_location=cuda moved the random-generator states to
+    the GPU and set_state refused them. The checkpoint must be loaded with map_location='cpu'."""
+    import torch
+
+    import hypstab.collection.cora_ego_denoiser as mod
+
+    lat = _toy_latents()
+    cfg = _small_config(epochs=8, patience=100)
+    ck = tmp_path / "m.ckpt"
+    mod.train_with_holdout(lat[:20], lat[20:], "mlp", cfg, cfg.denoiser_training, torch.device("cpu"), tag=5,
+                           size_buckets=4, checkpoint=ck, interrupt_after=3)
+    seen = []
+    real_load = torch.load
+    monkeypatch.setattr(mod.torch, "load", lambda *a, **k: seen.append(k.get("map_location")) or real_load(*a, **k))
+    mod.train_with_holdout(lat[:20], lat[20:], "mlp", cfg, cfg.denoiser_training, torch.device("cpu"), tag=5,
+                           size_buckets=4, checkpoint=ck)
+    assert seen == ["cpu"]
+    saved = real_load(ck, map_location="cpu", weights_only=False)
+    assert saved["noise"].dtype == torch.uint8 and saved["torch_rng"].dtype == torch.uint8

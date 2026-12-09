@@ -141,7 +141,9 @@ def train_with_holdout(fit: list[GraphLatent], holdout: list[GraphLatent], archi
     state = {"epoch": -1, "losses": [], "skipped": [], "holdout": [], "best_loss": float("inf"), "best_epoch": -1,
              "best_state": None, "stopped": "cap"}
     if checkpoint is not None and checkpoint.exists():
-        saved = torch.load(checkpoint, map_location=device, weights_only=False)
+        # Load on the CPU: the random-generator states must stay CPU ByteTensors (set_state refuses CUDA tensors);
+        # load_state_dict copies the model / optimiser values to their own device.
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
         model.load_state_dict(saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
         t_rng.bit_generator.state = saved["t_rng"]
