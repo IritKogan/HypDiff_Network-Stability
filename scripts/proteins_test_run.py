@@ -11,9 +11,13 @@ Usage (from the repository root):
         Refuses to start without the smoke estimate or with too little free disk (test_run.disk_safety_factor).
         Keep the computer from SLEEPING (Windows power settings): a sleeping computer does not run.
     python scripts/proteins_test_run.py --analyse DIR
-        CPU. DIR = <run dir>/test_run (or the unzipped zip). Adds the encoder + randomness baseline and uniformly
+        CPU. DIR = <run dir>/test_run or <run dir>/test_run_targeted_weighted (or the unzipped zip). Adds the encoder + randomness baseline and uniformly
         random repairs from the reference's saved scores; writes test_run_summary.json, test_run_report.txt and
         edge_pe.csv. Definitions: hypstab/collection/test_run.py.
+
+The attack is test_run.attack (first run: random; second run: targeted_weighted, own damage stream, folders
+test_run_smoke_targeted_weighted / test_run_targeted_weighted). The repair noise seeds do not depend on the attack, so
+the two runs are paired too (same seed per (series, batch); only the removed edges differ).
 
 Every method gets the SAME damaged graphs: nested cumulative levels per (graph, series) and the same noise seed per
 (series, batch) for every method and level (paired; the damaged graphs differ between levels, the seed does not).
@@ -52,6 +56,13 @@ from scripts.proteins_select import DEFAULT_RUN_DIR, load_config, open_selection
 TEST_MARKER = 2 * 10**6          # separates the test run's noise seeds from the selection / confirmation seeds
 
 
+def output_names(attack: str) -> tuple[str, str]:
+    """(smoke folder, run folder) inside the run dir. "random" keeps the first run's names (test_run_smoke /
+    test_run); another attack gets its own folders, so its files, config and size estimate never mix with them."""
+    suffix = "" if attack == "random" else f"_{attack}"
+    return f"test_run_smoke{suffix}", f"test_run{suffix}"
+
+
 def level_tag(fraction: float) -> str:
     return f"L{int(round(fraction * 100)):02d}"
 
@@ -87,8 +98,8 @@ def level_batches(config, graphs, series_ids: list[int], level: int) -> list[dic
     tr, per_batch = config.test_run, config.selection.graphs_per_batch
     drawn = max(series_ids) + 1
     order = sorted(range(len(graphs)), key=lambda i: (graphs[i].node_count, graphs[i].index))
-    damage = {g.index: damage_series_for_graph(g, tr.damage_fractions, ("random",), drawn,
-                                               config.perturbation.seed)["random"] for g in graphs}
+    damage = {g.index: damage_series_for_graph(g, tr.damage_fractions, (tr.attack,), drawn,
+                                               config.perturbation.seed)[tr.attack] for g in graphs}
     batches = []
     for s in series_ids:
         for b, start in enumerate(range(0, len(order), per_batch)):
@@ -106,8 +117,8 @@ def level_batches(config, graphs, series_ids: list[int], level: int) -> list[dic
     return batches
 
 
-def check_disk(run_dir: Path, out_dir: Path, factor: float, skip: bool) -> dict:
-    estimate_path = run_dir / "test_run_smoke" / "size_estimate.json"
+def check_disk(run_dir: Path, out_dir: Path, factor: float, skip: bool, smoke_name: str = "test_run_smoke") -> dict:
+    estimate_path = run_dir / smoke_name / "size_estimate.json"
     free = shutil.disk_usage(out_dir).free
     if not estimate_path.exists():
         if skip:
@@ -127,7 +138,8 @@ def run(args, smoke: bool) -> dict:
     run_dir = Path(args.run_dir)
     config = load_config(args, run_dir)
     tr = config.test_run
-    out_dir = run_dir / ("test_run_smoke" if smoke else "test_run")
+    smoke_name, run_name = output_names(tr.attack)
+    out_dir = run_dir / (smoke_name if smoke else run_name)
     open_selection(config, out_dir)       # saves config.toml; a different config in the same folder is refused
     (out_dir / "repairs").mkdir(exist_ok=True)
     settings = resolve_test_settings(config)
@@ -138,7 +150,7 @@ def run(args, smoke: bool) -> dict:
     else:
         graphs = [kept[i] for i in split.test]
         series_ids = list(range(tr.series))
-    disk = None if smoke else check_disk(run_dir, out_dir, tr.disk_safety_factor, args.skip_disk_check)
+    disk = None if smoke else check_disk(run_dir, out_dir, tr.disk_safety_factor, args.skip_disk_check, smoke_name)
     (out_dir / "graphs.json").write_text(json.dumps(
         [{"index": g.index, "node_count": g.node_count, "edges": len(g.edges), "graph_class": g.graph_label}
          for g in graphs], indent=1), encoding="utf-8")
@@ -153,7 +165,7 @@ def run(args, smoke: bool) -> dict:
     encoder.eval()
     K = config.selection.reconstructions
     print(f"[test] {'SMOKE on validation' if smoke else 'TEST'}: {len(graphs)} graphs, series {len(series_ids)}, "
-          f"levels {tr.damage_fractions}, K = {K}, device {device}", flush=True)
+          f"attack {tr.attack}, levels {tr.damage_fractions}, K = {K}, device {device}", flush=True)
     timing = {}
     for name, setting in settings.items():
         denoiser = None
@@ -185,7 +197,7 @@ def run(args, smoke: bool) -> dict:
                 seconds = time.time() - start
                 timing.setdefault(name, []).append(seconds / len(records))
                 rate = np.mean([rec["count"][rec["removed"]].sum() / (K * rec["removed_count"]) for rec in records])
-                print(f"[test] {name} {level_tag(fraction)} series {block[0]}-{block[-1]}: {len(records)} damaged "
+                print(f"[test] {tr.attack} {name} {level_tag(fraction)} series {block[0]}-{block[-1]}: {len(records)} damaged "
                       f"graphs, return rate {rate:.3f}, {seconds / len(records):.2f} s/damaged graph", flush=True)
     result = {"out_dir": str(out_dir)}
     if smoke:
@@ -318,6 +330,7 @@ def analyse(directory: Path) -> dict:
         writer.writerows(edge_rows)
     summary = {"commits": commits, "dirty": sorted({bool((i.get("git", {}) or {}).get("dirty")) for i in infos}),
                "filled_from_current_config": filled, "nested_pairs_checked": nested,
+               "attack": tr.attack,
                "settings": {"reference": tr.reference, "primary": tr.primary, "consistency": list(tr.consistency),
                             "noise_twins": list(tr.noise_twins), "baseline_temperature": tr.baseline_temperature},
                "levels": summary_levels}
@@ -332,7 +345,7 @@ def test_report(s: dict) -> str:
     lines = ["PROTEINS TEST RUN (settings fixed 2026-12-03 before the test graphs were read)",
              f"commits {s['commits']} dirty {s['dirty']}; nested (graph, series) pairs checked "
              f"{s['nested_pairs_checked']}; config filled from current file: {s['filled_from_current_config']}",
-             f"settings {json.dumps(s['settings'])}", "", "a - b with 95% interval over GRAPHS (positive = a higher)"]
+             f"attack {s['attack']}", f"settings {json.dumps(s['settings'])}", "", "a - b with 95% interval over GRAPHS (positive = a higher)"]
     for tag, lv in s["levels"].items():
         lines += ["", f"== {tag}: {lv['graphs']} graphs, {lv['damaged_graphs']} damaged graphs; stratified coverage "
                       f"{json.dumps(lv['stratified_coverage'])}"]

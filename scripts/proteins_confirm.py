@@ -140,7 +140,15 @@ def load_saved_config(directory: Path, current: str | Path | None = None):
     filled = [s for s in LATER_SECTIONS if s not in raw]
     for section in filled:
         raw[section] = now[section]
+    for (section, key), value in LATER_KEYS.items():
+        if section not in filled and key not in raw[section]:
+            raw[section][key] = value
+            filled.append(f"{section}.{key}")
     return proteins_config_from_dict(raw), filled
+
+
+# keys added to an existing section later, with the value the code used before the key existed (not the current one)
+LATER_KEYS = {("test_run", "attack"): "random"}      # 1d588f7 .. 005051d: level_batches hard-coded "random"
 
 
 def analyse(directory: Path) -> dict:

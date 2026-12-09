@@ -221,6 +221,11 @@ realism_series = 1                       # [NO SOURCE] MMD on the first repair o
 smoke_graphs = 4                         # --smoke: VALIDATION graphs only (never test graphs)
 smoke_series = 2
 disk_safety_factor = 2.0                 # [NO SOURCE] free space >= 2 x the size projected from the smoke run
+attack = "targeted_weighted"             # [students 2026-12-09] second test run: P(edge) ~ k_i * k_j, without
+                                         # replacement (Decision 6), own damage stream; everything else above unchanged.
+                                         # The FIRST test run (1d588f7) was "random" (hard-coded then; its saved config
+                                         # has no key -> filled as "random" by proteins_confirm.load_saved_config).
+                                         # Output: <run dir>/test_run_targeted_weighted (random: <run dir>/test_run).
 
 [guidance_pilot]
 # Guidance pilot (students 2026-12-07, fixed before the run; scripts/proteins_guidance_pilot.py). DEVELOPMENT work on

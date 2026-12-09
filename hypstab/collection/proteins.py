@@ -220,6 +220,9 @@ class ProteinsDiverseBaselineSection:
             raise ConfigError("diverse_baseline.calibration_bins must start at 0 and increase")
 
 
+TEST_RUN_ATTACKS = ("random", "targeted_weighted")   # targeted_deterministic dropped (Decision 6, 2026-11-26)
+
+
 @dataclass(frozen=True)
 class ProteinsTestRunSection:
     """The first TEST run (Decision 16 item 7, settings fixed 2026-12-03 after validation, before any test graph is
@@ -240,8 +243,12 @@ class ProteinsTestRunSection:
     smoke_graphs: int                # --smoke: this many VALIDATION graphs (never test graphs)
     smoke_series: int
     disk_safety_factor: float        # free space needed = projected size (measured in --smoke) x this factor
+    attack: str                      # damage attack of this run ("random" = the first run, 1d588f7, where it was
+                                     # hard-coded; "targeted_weighted" = its own stream, own output folder)
 
     def validate(self) -> None:
+        if self.attack not in TEST_RUN_ATTACKS:
+            raise ConfigError(f"test_run.attack must be one of {TEST_RUN_ATTACKS}, got {self.attack!r}")
         if len(self.noise_twins) != 1 + len(self.consistency):
             raise ConfigError("test_run.noise_twins must have one twin for primary and for each consistency setting")
         names = [self.reference, self.primary, *self.consistency, *self.noise_twins]
