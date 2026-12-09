@@ -66,7 +66,7 @@ def build_batch(graphs: list[CollectionGraph], visible_edges: list[np.ndarray], 
     sizes = np.array([g.node_count for g in graphs], dtype=np.int64)
     offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
     features = torch.cat([node_features(e, g.node_count, feature_mode, pe_dim,
-                                        getattr(g, "node_tags", None), tag_count)
+                                        getattr(g, "node_tags", None), tag_count, getattr(g, "centre", None))
                           for g, e in zip(graphs, visible_edges)])
     edges = np.concatenate([np.asarray(e, dtype=np.int64).reshape(-1, 2) + offsets[i]
                             for i, e in enumerate(visible_edges)])
@@ -119,7 +119,9 @@ def augmented_features(batch: GraphBatch, pe_dim: int, mode: str, rng: np.random
 
 def train_collection_encoder(train_graphs: list[CollectionGraph], validation_graphs: list[CollectionGraph],
                              config: CollectionConfig, device: torch.device, log_every: int = 0,
-                             audit: bool = False) -> CollectionEncoderResult:
+                             audit: bool = False, task_seed: int | None = None) -> CollectionEncoderResult:
+    """task_seed: seed of the hidden validation edges / non-edges (default encoder.seed = the old behaviour). The
+    Cora ego sweep passes a FIXED seed so every variant and replicate is scored on the same pairs."""
     enc = config.encoder
     feature_mode = config.features.mode
     torch.manual_seed(enc.seed)
@@ -127,14 +129,15 @@ def train_collection_encoder(train_graphs: list[CollectionGraph], validation_gra
     sign_rng = np.random.default_rng([enc.seed, SIGN_STREAM])
     pe_dim = config.features.pe_dim
     augment = (config.features.pe_augment
-               if feature_mode in ("laplacian_degree", "laplacian_degree_tags") else "none")
+               if feature_mode in ("laplacian_degree", "laplacian_degree_tags", "laplacian_degree_centre") else "none")
 
     tags = config.features.tag_count
     train = build_batch(train_graphs, [g.edges for g in train_graphs], feature_mode, enc.adjacency_norm, device,
                         pe_dim, tags)
     train_pos = torch.as_tensor(np.concatenate([train.global_pairs(i, g.edges) for i, g in enumerate(train_graphs)]),
                                 device=device)
-    tasks = [validation_task(g, config.encoder_validation.hidden_fraction, enc.seed) for g in validation_graphs]
+    task_seed = enc.seed if task_seed is None else task_seed
+    tasks = [validation_task(g, config.encoder_validation.hidden_fraction, task_seed) for g in validation_graphs]
     val = build_batch(validation_graphs, [t[0] for t in tasks], feature_mode, enc.adjacency_norm, device, pe_dim,
                       tags)
     val_pos = torch.as_tensor(np.concatenate([val.global_pairs(i, t[1]) for i, t in enumerate(tasks)]), device=device)

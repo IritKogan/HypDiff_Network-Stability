@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import fields, replace
+import json
 from pathlib import Path
 import tomllib
 
@@ -21,6 +22,7 @@ from hypstab.collection.cora_ego import (
     build_graph,
     check_source,
     cora_ego_config_from_dict,
+    cora_ego_config_to_toml,
     cora_ego_config_to_toml,
     ego_networks,
     keep_ego,
@@ -284,3 +286,115 @@ def test_script_never_measures_test_structure(tmp_path, monkeypatch):
     report = script.structure_report(split, seed=0)
     assert seen and all(id(g) not in test_ids for group in seen for g in group)
     assert "test" not in report["groups"] and report["test_counts_only"]["graphs"] == 6
+
+
+# --------------------------------------------------------------------------- stage 2: encoder features / sweep
+
+
+def test_centre_distance_one_hot_by_hand():
+    from hypstab.collection.data import centre_distance_one_hot
+
+    # centre 0 - 1 - 2 - 3 (distance 3), node 4 not connected
+    onehot = centre_distance_one_hot(np.array([[0, 1], [1, 2], [2, 3]]), 5, centre=0)
+    assert onehot.argmax(axis=1).tolist() == [0, 1, 2, 2, 2]
+    assert onehot.sum(axis=1).tolist() == [1, 1, 1, 1, 1]
+    # the centre has lost every edge: it is still column 0, everyone else the last column
+    assert centre_distance_one_hot(np.zeros((0, 2)), 3, centre=1).argmax(axis=1).tolist() == [2, 0, 2]
+    with pytest.raises(ValueError):
+        centre_distance_one_hot(np.zeros((0, 2)), 3, centre=3)
+
+
+def test_centre_features_layout_and_small_graph_padding():
+    from hypstab.collection.data import node_features
+
+    edges = np.array([[0, 1], [0, 2], [2, 3], [3, 4]])
+    plain = node_features(edges, 5, "laplacian_degree", pe_dim=8).numpy()
+    centre = node_features(edges, 5, "laplacian_degree_centre", pe_dim=8, centre=0).numpy()
+    assert plain.shape == (5, 9) and centre.shape == (5, 12)
+    assert np.array_equal(centre[:, :9], plain)               # same Laplacian + degree columns first
+    assert np.all(plain[:, 4:8] == 0)                          # 5 nodes -> only 4 eigenvectors, rest zero
+    assert centre[:, 9:].argmax(axis=1).tolist() == [0, 1, 1, 2, 2]
+    with pytest.raises(ValueError):
+        node_features(edges, 5, "laplacian_degree_centre", pe_dim=2)
+
+
+def test_to_collection_graphs_centre_is_local():
+    g = EgoGraph(centre=17, nodes=np.array([3, 9, 17, 40, 41]), edges=np.array([[0, 2], [1, 2], [2, 3], [3, 4]]),
+                 unchanged=True)
+    (c,) = cora_ego.to_collection_graphs([g])
+    assert c.centre == 2 and c.index == 0 and c.node_count == 5
+    with pytest.raises(ValueError):
+        cora_ego.to_collection_graphs([replace(g, centre=5)])
+
+
+@pytest.mark.parametrize("section,key,value", [
+    ("features", "mode", "laplacian_degree_tags"), ("features", "tag_count", 3),
+    ("encoder", "edge_drop_mode", "fixed"), ("encoder_validation", "report_fractions", [0.3]),
+    ("encoder_sweep", "feature_modes", ["identity"])])
+def test_stage2_config_rejects(section, key, value):
+    raw = raw_config()
+    raw[section][key] = value
+    with pytest.raises(ConfigError):
+        cora_ego_config_from_dict(raw)
+
+
+def _tiny_config(**encoder):
+    from dataclasses import replace as rep
+
+    return rep(CONFIG, encoder=rep(CONFIG.encoder, max_epochs=3, dim=16, **encoder),
+               features=rep(CONFIG.features, mode="laplacian_degree_centre", pe_dim=2))
+
+
+def test_validation_pairs_do_not_depend_on_the_encoder_seed():
+    import torch
+
+    from hypstab.collection.encoder import train_collection_encoder
+
+    n, edges = toy_graph()
+    split = split_ego_networks(n, edges, EGO, EgoSplitSection(seed=3, test_graphs=6, validation_graphs=4))
+    train, val = cora_ego.to_collection_graphs(split.train[:20]), cora_ego.to_collection_graphs(split.validation)
+    pairs = []
+    for seed in (1, 2):
+        res = train_collection_encoder(train, val, _tiny_config(seed=seed), torch.device("cpu"), audit=True,
+                                       task_seed=99)
+        pairs.append(res.audit["validation_hidden_pairs"])
+    assert np.array_equal(pairs[0], pairs[1])
+    # the features of a validation graph come from its VISIBLE edges: no hidden pair is in the adjacency
+    adjacency_pairs = {tuple(sorted(p)) for p in res.audit["validation_adjacency_pairs"].tolist()}
+    assert not adjacency_pairs & {tuple(sorted(p)) for p in pairs[0].tolist()}
+
+
+def test_sweep_smoke_on_a_toy_split(tmp_path):
+    import scripts.cora_ego_encoder_sweep as sweep
+
+    n, edges = toy_graph(n=1000)
+    split = split_ego_networks(n, edges, CONFIG.ego, CONFIG.split)
+    split_dir = tmp_path / "split"
+    split_dir.mkdir()
+    save_split(split_dir / "ego_split.npz", split)
+    (split_dir / "config.toml").write_text(cora_ego_config_to_toml(CONFIG), encoding="utf-8")
+    result = sweep.main(["--split", str(split_dir / "ego_split.npz"), "--run-dir", str(tmp_path / "run"),
+                         "--smoke", "--log-every", "0", "--set", "encoder.dim=16"])
+    rows = list((tmp_path / "run" / "variants").iterdir())
+    assert len(rows) == 3                                       # 2 modes x pe 2, + 1 replicate of the finalist
+    assert set(result["references"]) == {"0.3", "0.1"}
+    for variant in result["variants"]:
+        assert set(variant) >= {"auc_0.3", "auc_0.1"}
+    check = json.loads((tmp_path / "run" / "split_check.json").read_text())
+    assert check["test_graphs_not_used"] == len(split.test) and all(v == 0 for v in check["leakage_audit"].values())
+    # resume: nothing is trained again
+    again = sweep.main(["--split", str(split_dir / "ego_split.npz"), "--run-dir", str(tmp_path / "run"),
+                        "--smoke", "--log-every", "0", "--set", "encoder.dim=16"])
+    assert again["best_by_mean_primary"] == result["best_by_mean_primary"]
+
+
+def test_sweep_refuses_a_split_with_other_settings(tmp_path):
+    import scripts.cora_ego_encoder_sweep as sweep
+
+    n, edges = toy_graph(n=1000)
+    split = split_ego_networks(n, edges, CONFIG.ego, CONFIG.split)
+    save_split(tmp_path / "ego_split.npz", split)
+    other = replace(CONFIG, split=replace(CONFIG.split, seed=1))
+    (tmp_path / "config.toml").write_text(cora_ego_config_to_toml(other), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        sweep.load_checked_split(tmp_path / "ego_split.npz", CONFIG)

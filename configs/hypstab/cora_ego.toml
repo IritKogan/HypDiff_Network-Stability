@@ -36,3 +36,64 @@ exclude_complete_graphs = true           # as PROTEINS (p_e = 1 whatever the mod
 seed = 20261211
 test_graphs = 25                         # [students 2026-12-09] pilot 25 / 25 [NO SOURCE]
 validation_graphs = 25
+
+[geometry]
+manifold = "poincare"
+curvature = 1.0                          # [paper] c = 1 fixed
+
+[features]
+# Computed from the graph the model SEES at every stage (complete train graph; validation graph with hidden edges;
+# damaged graph at repair). Candidates (students 2026-12-09 19:01), compared by [encoder_sweep]:
+# "laplacian_degree" = [U_k, (degree + 1) / n] (as PROTEINS without node tags; Dwivedi et al. 2020; no HypDiff source);
+# "laplacian_degree_centre" = the same + one-hot distance from the ego centre in the visible graph, 3 columns:
+#   0 = the centre, 1 = neighbour of the centre, 2 = distance 2, further, or no path to the centre
+#   (one shared column: training graphs are complete 2-hop ego networks, so "further / no path" never occurs in
+#   training and a column of its own would never be trained) [Claude's proposal, NO SOURCE].
+# Graphs with n <= pe_dim: the missing eigenvectors are ZERO columns (as PROTEINS).
+mode = "laplacian_degree"                # set per variant by the sweep; the final choice is written here afterwards
+pe_dim = 4
+pe_augment = "sign"                      # TRAINING only [Dwivedi et al. 2020], as SBM / PROTEINS
+tag_count = 0                            # Cora: no node tags (text excluded)
+
+[encoder]
+# [round1] paper package, NO edge drop (Decision 15); trained on the complete train ego networks. = PROTEINS.
+seed = 20261212
+dim = 256
+num_layers = 2
+activation = "relu"
+final_activation = "relu"
+dropout = 0.2
+bias = false
+max_epochs = 2000                        # as SBM / PROTEINS [NO SOURCE for collections]
+patience = 200
+learning_rate = 0.001
+weight_decay = 1e-5
+negatives_per_positive = 1
+adjacency_norm = "row"
+grad_clip_norm = 10.0
+edge_drop_mode = "none"
+edge_drop_fraction = 0.0
+edge_drop_loss = "dropped"               # unused with edge_drop_mode = "none"
+
+[encoder_validation]
+# In every VALIDATION graph this share of edges is hidden from the encoder (features computed WITHOUT them) and
+# scored against the same number of non-edges of the complete graph (pooled AUC). [students 2026-12-09 19:01]:
+# primary 30% = the planned damage level (early stopping + choice); 10% reported with the chosen epoch's model.
+# Same hidden edges / non-edges for every variant and replicate (task_seed). Test graphs are never read.
+hidden_fraction = 0.3
+report_fractions = [0.1]
+task_seed = 20261213
+
+[decoder]
+fermi_dirac_r = 2.0                      # [paper / upstream]
+fermi_dirac_t = 1.0
+
+[encoder_sweep]
+# Encoder only (no diffusion). Two stages as PROTEINS: every variant once, then replicates 1 .. replicates - 1 for
+# the `finalists` best. Choice = best mean primary AUC over a finalist's replicates. Compared with common neighbours,
+# Adamic-Adar and spectral (no learning) on the same pairs; NOT beating spectral is examined, not an automatic stop
+# [students 2026-12-09 19:01].
+feature_modes = ["laplacian_degree", "laplacian_degree_centre"]
+pe_dims = [2, 4, 8]                      # [as PROTEINS; NO SOURCE] graphs have 5-20 nodes (pe 8: zeros for n <= 8)
+replicates = 3                           # [as PROTEINS]
+finalists = 2

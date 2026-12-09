@@ -34,8 +34,10 @@ from typing import Any
 import networkx as nx
 import numpy as np
 
+from hypstab.collection.config import FeaturesSection
 from hypstab.collection.realism import realism
-from hypstab.config import ConfigError, RunSection, _build, _toml_value, config_to_dict
+from hypstab.config import (ConfigError, DecoderSection, EncoderSection, GeometrySection, RunSection, _build,
+                            _toml_value, config_to_dict)
 
 
 # --------------------------------------------------------------------------- config
@@ -85,15 +87,71 @@ class EgoSplitSection:
 
 
 @dataclass(frozen=True)
+class CoraEgoEncoderValidationSection:
+    """Encoder selection on the VALIDATION graphs. hidden_fraction = the PRIMARY task (early stopping and the
+    choice); report_fractions = further shares, scored with the chosen epoch's model (reported only). Every variant
+    and replicate is scored on the same hidden edges / non-edges: they are drawn from task_seed, not the encoder
+    seed."""
+    hidden_fraction: float
+    report_fractions: tuple[float, ...]
+    task_seed: int
+
+    def validate(self) -> None:
+        for value in (self.hidden_fraction,) + self.report_fractions:
+            if not 0.0 < value < 1.0:
+                raise ConfigError(f"encoder_validation fractions must be in (0, 1), got {value}")
+        if self.hidden_fraction in self.report_fractions or len(set(self.report_fractions)) != len(self.report_fractions):
+            raise ConfigError("encoder_validation.report_fractions must be distinct and not repeat hidden_fraction")
+        if self.task_seed < 0:
+            raise ConfigError("encoder_validation.task_seed must be >= 0")
+
+
+SWEEP_MODES = ("laplacian_degree", "laplacian_degree_centre")
+
+
+@dataclass(frozen=True)
+class CoraEgoEncoderSweepSection:
+    feature_modes: tuple[str, ...]
+    pe_dims: tuple[int, ...]
+    replicates: int
+    finalists: int
+
+    def validate(self) -> None:
+        if not self.feature_modes or not self.pe_dims:
+            raise ConfigError("encoder_sweep.feature_modes and pe_dims must not be empty")
+        if len(set(self.feature_modes)) != len(self.feature_modes) or len(set(self.pe_dims)) != len(self.pe_dims):
+            raise ConfigError("encoder_sweep.feature_modes / pe_dims must not repeat")
+        for mode in self.feature_modes:
+            if mode not in SWEEP_MODES:
+                raise ConfigError(f"encoder_sweep.feature_modes: {mode!r} not in {SWEEP_MODES}")
+        if any(d < 1 for d in self.pe_dims) or self.replicates < 1:
+            raise ConfigError("encoder_sweep.pe_dims must be >= 1 and replicates >= 1")
+        if not 1 <= self.finalists <= len(self.feature_modes) * len(self.pe_dims):
+            raise ConfigError("encoder_sweep.finalists must be between 1 and the number of variants")
+
+
+@dataclass(frozen=True)
 class CoraEgoConfig:
     run: RunSection
     data: CoraEgoDataSection
     ego: EgoSection
     split: EgoSplitSection
+    geometry: GeometrySection
+    features: FeaturesSection
+    encoder: EncoderSection
+    encoder_validation: CoraEgoEncoderValidationSection
+    decoder: DecoderSection
+    encoder_sweep: CoraEgoEncoderSweepSection
 
     def validate(self) -> None:
         for f in fields(self):
             getattr(self, f.name).validate()
+        if self.features.mode not in SWEEP_MODES or self.features.tag_count != 0:
+            raise ConfigError("features: mode must be laplacian_degree / laplacian_degree_centre and tag_count 0 "
+                              "(Cora: structure only, no node tags, no text)")
+        if self.encoder.edge_drop_mode != "none":
+            raise ConfigError("encoder.edge_drop_mode must be 'none' (Decision 15: the encoder is not trained for "
+                              "the recovery task)")
 
 
 def cora_ego_config_from_dict(raw: dict[str, Any]) -> CoraEgoConfig:
@@ -366,6 +424,63 @@ def cross_overlap(graphs: list[EgoGraph], earlier: list[EgoGraph]) -> dict[str, 
         "distinct_edges": len(edges),
         "shared_edges": len(edges & old_edges),
     }
+
+
+# --------------------------------------------------------------------------- encoder inputs
+
+
+@dataclass(frozen=True)
+class EgoCollectionGraph:
+    """An ego network in the form the collection encoder takes (hypstab/collection/encoder.py): local node ids,
+    `centre` = the LOCAL index of the ego centre (feature mode laplacian_degree_centre). No text features."""
+    index: int                   # position inside its group (seeds the validation task)
+    node_count: int
+    edges: np.ndarray
+    centre: int
+
+
+def to_collection_graphs(graphs: list[EgoGraph]) -> list[EgoCollectionGraph]:
+    out = []
+    for position, g in enumerate(graphs):
+        centre = int(np.searchsorted(g.nodes, g.centre))
+        if centre >= g.node_count or g.nodes[centre] != g.centre:
+            raise ValueError(f"centre {g.centre} is not a node of its ego network")
+        out.append(EgoCollectionGraph(index=position, node_count=g.node_count, edges=g.edges, centre=centre))
+    return out
+
+
+def variant_config(config: CoraEgoConfig, mode: str, pe_dim: int, replicate: int) -> CoraEgoConfig:
+    """One sweep variant: features + encoder seed changed; the validation task seed is NOT changed."""
+    from dataclasses import replace
+
+    from hypstab.collection.proteins import replicate_seed
+
+    return replace(config, features=replace(config.features, mode=mode, pe_dim=pe_dim),
+                   encoder=replace(config.encoder, seed=replicate_seed(config.encoder.seed, replicate)))
+
+
+def variant_name(mode: str, pe_dim: int, replicate: int) -> str:
+    short = {"laplacian_degree": "lap", "laplacian_degree_centre": "lap_centre"}[mode]
+    return f"{short}_pe{pe_dim}_r{replicate}"
+
+
+def encoder_auc(model, graphs: list[EgoCollectionGraph], hidden_fraction: float, task_seed: int,
+                config: CoraEgoConfig, device) -> float:
+    """Pooled AUC of hidden edges vs the same number of non-edges, features from the visible edges only (the same
+    task as early stopping: encoder.validation_task)."""
+    import torch
+
+    from hypstab.collection.encoder import build_batch, validation_task
+    from hypstab.training.autoencoder import validation_auc
+
+    tasks = [validation_task(g, hidden_fraction, task_seed) for g in graphs]
+    batch = build_batch(graphs, [t[0] for t in tasks], config.features.mode, config.encoder.adjacency_norm, device,
+                        config.features.pe_dim, config.features.tag_count)
+    pos = torch.as_tensor(np.concatenate([batch.global_pairs(i, t[1]) for i, t in enumerate(tasks)]), device=device)
+    neg = torch.as_tensor(np.concatenate([batch.global_pairs(i, t[2]) for i, t in enumerate(tasks)]), device=device)
+    model.eval()
+    with torch.no_grad():
+        return float(validation_auc(model, model.encode(batch.features, batch.adjacency), pos, neg))
 
 
 # --------------------------------------------------------------------------- saving

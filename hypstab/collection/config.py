@@ -37,7 +37,8 @@ from hypstab.config import (
 # identity_degree: upstream graph-level [I_n, (deg + 1) / n]; laplacian_degree (students 2026-11-30): [U_k, (deg + 1) / n]
 # with U_k = the k = pe_dim eigenvectors of the normalised Laplacian after the trivial one (Dwivedi et al. 2020)
 # laplacian_degree_tags (Decision 16 item 2, option (c)): laplacian_degree + one-hot node tag (PROTEINS)
-FEATURE_MODES = ("identity", "identity_degree", "laplacian_degree", "laplacian_degree_tags")
+FEATURE_MODES = ("identity", "identity_degree", "laplacian_degree", "laplacian_degree_tags",
+                 "laplacian_degree_centre")    # centre: Cora ego collection (students 2026-12-09)
 PE_AUGMENTS = ("none", "sign", "rotation")              # training-only augmentation of the eigenvector columns
 ARCHITECTURES = ("attention", "mlp", "gcn")             # students 2026-11-30 evening
 ADD_RULES = ("top_m",)                                  # add exactly m = number of removed edges

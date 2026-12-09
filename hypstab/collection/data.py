@@ -130,10 +130,37 @@ def tag_one_hot(node_tags: np.ndarray, tag_count: int) -> np.ndarray:
     return np.eye(tag_count)[tags]
 
 
+CENTRE_DISTANCE_COLUMNS = 3     # distance from the ego centre: 0 | 1 | "2, further, or not connected"
+
+
+def centre_distance_one_hot(visible_edges: np.ndarray, node_count: int, centre: int) -> np.ndarray:
+    """(n, 3) one-hot of each node's hop distance from the ego centre IN THE VISIBLE GRAPH (Cora ego collection,
+    students 2026-12-09): column 0 = the centre, 1 = a neighbour of the centre, 2 = everything else, i.e. distance 2,
+    distance > 2 or no path to the centre at all. Why one shared last column: training graphs are complete 2-hop ego
+    networks, where every node is at distance <= 2; distance > 2 / no path appears only once edges are hidden or
+    removed, so a column of its own would never be seen in training (an untrained weight). [Claude's choice]"""
+    if not 0 <= centre < node_count:
+        raise ValueError(f"centre {centre} outside 0 .. {node_count - 1}")
+    edges = np.asarray(visible_edges, dtype=np.int64).reshape(-1, 2)
+    neighbours = [[] for _ in range(node_count)]
+    for u, v in edges.tolist():
+        neighbours[u].append(v)
+        neighbours[v].append(u)
+    distance = np.full(node_count, CENTRE_DISTANCE_COLUMNS - 1, dtype=np.int64)
+    distance[centre] = 0
+    for v in neighbours[centre]:
+        if v != centre:
+            distance[v] = 1
+    return np.eye(CENTRE_DISTANCE_COLUMNS)[distance]
+
+
 def node_features(visible_edges: np.ndarray, node_count: int, mode: str, pe_dim: int = 0,
-                  node_tags: np.ndarray | None = None, tag_count: int = 0) -> torch.Tensor:
+                  node_tags: np.ndarray | None = None, tag_count: int = 0,
+                  centre: int | None = None) -> torch.Tensor:
     """Node features from the edges the model sees (complete train graph or damaged graph).
 
+    "laplacian_degree_centre" (Cora ego collection) = [U_k, (degree + 1) / n, one-hot distance from the centre in
+    the visible graph: 0 | 1 | 2-or-further-or-no-path] (centre_distance_one_hot).
     "laplacian_degree_tags" (Decision 16 item 2, option (c)) = [U_k, (degree + 1) / n, one-hot node tag]; the
     tags are node information from the dataset, not edges (no leakage). Eigenvector columns always come first
     (the training-only sign / rotation augmentation acts on the first pe_dim columns).
@@ -142,9 +169,13 @@ def node_features(visible_edges: np.ndarray, node_count: int, mode: str, pe_dim:
         values = np.eye(node_count)
     elif mode == "identity_degree":
         values = identity_degree_features(visible_edges, node_count)
-    elif mode in ("laplacian_degree", "laplacian_degree_tags"):
+    elif mode in ("laplacian_degree", "laplacian_degree_tags", "laplacian_degree_centre"):
         degree_column = identity_degree_features(visible_edges, node_count)[:, -1:]
         parts = [padded_laplacian_eigenvectors(visible_edges, node_count, pe_dim), degree_column]
+        if mode == "laplacian_degree_centre":
+            if centre is None:
+                raise ValueError("laplacian_degree_centre needs the ego centre's local index")
+            parts.append(centre_distance_one_hot(visible_edges, node_count, centre))
         if mode == "laplacian_degree_tags":
             if node_tags is None or len(node_tags) != node_count:
                 raise ValueError("laplacian_degree_tags needs one node tag per node")
