@@ -34,7 +34,7 @@ from typing import Any
 import networkx as nx
 import numpy as np
 
-from hypstab.collection.config import FeaturesSection
+from hypstab.collection.config import CollectionDenoiserSection, CollectionDiffusionSection, FeaturesSection
 from hypstab.collection.proteins import ProteinsCommunitySection
 from hypstab.collection.realism import realism
 from hypstab.config import (ConfigError, DecoderSection, EncoderSection, GeometrySection, RunSection, _build,
@@ -158,6 +158,57 @@ class KCheckSection:
 
 
 @dataclass(frozen=True)
+class DenoiserTrainingSection:
+    """Stopping rule, checkpoints and size groups for the denoisers (hypstab/collection/cora_ego_denoiser.py)."""
+    holdout_fraction: float      # share of TRAIN ego networks held out for the stopping rule (never trained on)
+    holdout_draws: int           # fixed (t, noise) draws per hold-out graph
+    eval_every: int
+    patience: int
+    checkpoint_every: int
+    size_buckets: int
+    seed: int
+
+    def validate(self) -> None:
+        if not 0.0 < self.holdout_fraction < 0.5:
+            raise ConfigError("denoiser_training.holdout_fraction must be in (0, 0.5)")
+        if min(self.holdout_draws, self.eval_every, self.patience, self.checkpoint_every, self.size_buckets) < 1:
+            raise ConfigError("denoiser_training: draws, eval_every, patience, checkpoint_every, size_buckets >= 1")
+        if self.patience < self.eval_every or self.seed < 0:
+            raise ConfigError("denoiser_training.patience must be >= eval_every and seed >= 0")
+
+
+@dataclass(frozen=True)
+class CoraEgoSelectionSection:
+    """Validation protocol for the diffusion pilot (students 2026-12-09 23:02); used by the selection stage."""
+    search_series: int           # series 0 .. search_series - 1 = the k-check damages (k_check seeds)
+    confirmation_series: int     # the NEXT series, fixed now, used only for the chosen setting(s)
+    reconstructions: int
+    repair_seed: int
+    t_star_candidates: tuple[int, ...]
+    excess_similarity_max: float
+    gumbel_temperatures: tuple[float, ...]
+    possible_repairs_cap: int
+    mmd_repair_index: int
+    bootstrap_samples: int
+    bootstrap_seed: int
+
+    def validate(self) -> None:
+        if self.search_series < 1 or self.confirmation_series < 1 or self.reconstructions < 2:
+            raise ConfigError("selection: search / confirmation series >= 1, reconstructions >= 2")
+        if not self.t_star_candidates or len(set(self.t_star_candidates)) != len(self.t_star_candidates):
+            raise ConfigError("selection.t_star_candidates must be distinct and non-empty")
+        if not 0.0 < self.excess_similarity_max < 1.0:
+            raise ConfigError("selection.excess_similarity_max must be in (0, 1)")
+        if not self.gumbel_temperatures or any(t <= 0 for t in self.gumbel_temperatures):
+            raise ConfigError("selection.gumbel_temperatures must be positive")
+        if not 0 <= self.mmd_repair_index < self.reconstructions:
+            raise ConfigError("selection.mmd_repair_index must be a repair index")
+        if self.possible_repairs_cap < 1 or self.bootstrap_samples < 100 or min(self.repair_seed,
+                                                                                 self.bootstrap_seed) < 0:
+            raise ConfigError("selection: possible_repairs_cap >= 1, bootstrap_samples >= 100, seeds >= 0")
+
+
+@dataclass(frozen=True)
 class CoraEgoConfig:
     run: RunSection
     data: CoraEgoDataSection
@@ -171,6 +222,10 @@ class CoraEgoConfig:
     encoder_sweep: CoraEgoEncoderSweepSection
     community: "ProteinsCommunitySection"
     k_check: KCheckSection
+    diffusion: CollectionDiffusionSection
+    denoiser: CollectionDenoiserSection
+    denoiser_training: DenoiserTrainingSection
+    selection: CoraEgoSelectionSection
 
     def validate(self) -> None:
         for f in fields(self):
@@ -178,6 +233,10 @@ class CoraEgoConfig:
         if self.features.mode not in SWEEP_MODES or self.features.tag_count != 0:
             raise ConfigError("features: mode must be laplacian_degree / laplacian_degree_centre and tag_count 0 "
                               "(Cora: structure only, no node tags, no text)")
+        if "gcn" in self.denoiser.architectures:
+            raise ConfigError("denoiser.architectures: gcn is not used on graphs of different sizes")
+        if any(t >= self.diffusion.timesteps for t in self.selection.t_star_candidates):
+            raise ConfigError("selection.t_star_candidates must be < diffusion.timesteps")
         if self.encoder.edge_drop_mode != "none":
             raise ConfigError("encoder.edge_drop_mode must be 'none' (Decision 15: the encoder is not trained for "
                               "the recovery task)")

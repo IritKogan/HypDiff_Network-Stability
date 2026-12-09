@@ -572,3 +572,123 @@ def test_k_check_script_on_a_toy_split(tmp_path):
     assert set(summary["community_diagnostics"]) == {"s5", "s10", "k3fixed"}
     check = json.loads((tmp_path / "run" / "split_check.json").read_text())
     assert check["test_graphs_not_used"] == len(split.test)
+
+
+# --------------------------------------------------------------------------- denoiser training (pilot)
+
+
+def _toy_latents(count=24, seed=0):
+    """Latents of toy ego networks of different sizes (5-10 nodes), from random points."""
+    import torch
+
+    from hypstab.collection.diffusion import graph_latent
+
+    rng = np.random.default_rng(seed)
+    out = []
+    for i in range(count):
+        n = int(rng.integers(5, 11))
+        emb = torch.as_tensor(rng.normal(0, 0.1, size=(n, 6)), dtype=torch.float32)
+        out.append(graph_latent(emb, i, max(1, int(np.floor(n / 5 + 0.5))), CONFIG))
+    return out
+
+
+def _small_config(epochs=12, **training):
+    from dataclasses import replace as rep
+
+    return rep(CONFIG, denoiser=rep(CONFIG.denoiser, epochs=epochs, widths=(16, 16)),
+               denoiser_training=rep(CONFIG.denoiser_training, **{"eval_every": 3, "patience": 6,
+                                                                  "checkpoint_every": 4, **training}))
+
+
+def test_holdout_positions():
+    from hypstab.collection.cora_ego_denoiser import holdout_positions
+
+    fit, held = holdout_positions(100, 0.1, 5)
+    assert len(held) == 10 and len(fit) == 90 and not set(fit) & set(held)
+    assert sorted(set(fit) | set(held)) == list(range(100))
+    again = holdout_positions(100, 0.1, 5)
+    assert np.array_equal(fit, again[0]) and np.array_equal(held, again[1])
+
+
+def test_training_copy_equals_train_generative_denoiser():
+    import torch
+
+    from hypstab.collection.cora_ego_denoiser import train_with_holdout
+    from hypstab.collection.diffusion import train_generative_denoiser
+
+    lat = _toy_latents()
+    cfg = _small_config()
+    ours = train_with_holdout(lat[:20], lat[20:], "mlp", cfg, cfg.denoiser_training, torch.device("cpu"), tag=5,
+                              size_buckets=4, stop=False)
+    theirs = train_generative_denoiser(lat[:20], [np.zeros((0, 2))] * 20, "mlp", cfg, torch.device("cpu"),
+                                       community_tag=5, size_buckets=4)
+    assert np.allclose(ours["history"]["train_loss"], theirs.history["train_loss"], rtol=0, atol=1e-7)
+    for a, b in zip(ours["last_model"].state_dict().values(), theirs.model.state_dict().values()):
+        assert torch.allclose(a, b, atol=1e-7)
+
+
+def test_training_keeps_the_best_holdout_epoch_and_stops():
+    import torch
+
+    from hypstab.collection.cora_ego_denoiser import fixed_draws, holdout_loss, train_with_holdout
+
+    lat = _toy_latents()
+    cfg = _small_config(epochs=60, patience=6)
+    out = train_with_holdout(lat[:20], lat[20:], "mlp", cfg, cfg.denoiser_training, torch.device("cpu"), tag=5,
+                             size_buckets=4)
+    h = out["history"]
+    values = dict((e, v) for e, v in h["holdout_loss"])
+    assert h["best_epoch"] == min(values, key=values.get) and h["best_holdout_loss"] == min(values.values())
+    if h["stopped"] == "patience":
+        assert h["epochs_run"] - 1 - h["best_epoch"] >= 6
+    # the kept model reproduces the best hold-out loss (fixed draws)
+    draws = fixed_draws(lat[20:], cfg.denoiser_training.holdout_draws, cfg.denoiser_training.seed, cfg, 4,
+                        torch.device("cpu"))
+    assert holdout_loss(out["model"], draws, cfg) == pytest.approx(h["best_holdout_loss"], rel=1e-6)
+
+
+def test_training_resume_continues_exactly(tmp_path):
+    import torch
+
+    from hypstab.collection.cora_ego_denoiser import train_with_holdout
+
+    lat = _toy_latents()
+    cfg = _small_config(epochs=20, patience=100)
+    straight = train_with_holdout(lat[:20], lat[20:], "mlp", cfg, cfg.denoiser_training, torch.device("cpu"),
+                                  tag=5, size_buckets=4)
+    ck = tmp_path / "m.ckpt"
+    assert train_with_holdout(lat[:20], lat[20:], "mlp", cfg, cfg.denoiser_training, torch.device("cpu"), tag=5,
+                              size_buckets=4, checkpoint=ck, interrupt_after=9) is None
+    resumed = train_with_holdout(lat[:20], lat[20:], "mlp", cfg, cfg.denoiser_training, torch.device("cpu"), tag=5,
+                                 size_buckets=4, checkpoint=ck)
+    assert resumed["history"]["train_loss"] == straight["history"]["train_loss"]
+    assert resumed["history"]["holdout_loss"] == straight["history"]["holdout_loss"]
+    for a, b in zip(resumed["model"].state_dict().values(), straight["model"].state_dict().values()):
+        assert torch.equal(a, b)
+
+
+def test_denoiser_script_smoke_on_a_toy_split(tmp_path):
+    import torch
+    import scripts.cora_ego_denoisers as den
+    from dataclasses import replace as rep
+    from hypstab.training.autoencoder import build_autoencoder
+
+    n, edges = toy_graph(n=1000)
+    split = split_ego_networks(n, edges, CONFIG.ego, CONFIG.split)
+    split_dir = tmp_path / "split"
+    split_dir.mkdir()
+    save_split(split_dir / "ego_split.npz", split)
+    small = rep(CONFIG, encoder=rep(CONFIG.encoder, dim=16))
+    (split_dir / "config.toml").write_text(cora_ego_config_to_toml(small), encoding="utf-8")
+    torch.manual_seed(0)
+    torch.save(build_autoencoder(8, small).state_dict(), tmp_path / "encoder.pt")
+    common = ["--split", str(split_dir / "ego_split.npz"), "--encoder", str(tmp_path / "encoder.pt"),
+              "--run-dir", str(tmp_path / "run"), "--set", "encoder.dim=16", "--smoke", "--log-every", "0"]
+    summary = den.main(common)
+    assert list(summary) == ["mlp_L0_s5"]
+    assert (tmp_path / "run" / "denoisers" / "mlp_L0_s5.pt").exists()
+    assert (tmp_path / "run" / "checkpoints" / "mlp_L0_s5.ckpt").exists()
+    holdout = json.loads((tmp_path / "run" / "holdout.json").read_text())
+    assert len(holdout["holdout"]) == 4 and not set(holdout["fit"]) & set(holdout["holdout"])   # 10% of 40
+    again = den.main(common)                                     # resume: nothing is trained again
+    assert again == summary

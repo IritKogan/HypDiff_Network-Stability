@@ -138,3 +138,76 @@ series = 5                               # [NO SOURCE] as the PROTEINS confirmat
 perturbation_seed = 20261216
 bootstrap_samples = 2000
 bootstrap_seed = 20261217
+
+[diffusion]
+timesteps = 1000                         # [paper] T
+radial_delta = 0.4                       # [paper appendix I]
+angular_noise = "folded"                 # [paper appendix C.1]
+clip_x0_candidates = [false, true]       # [students 2026-12-09 23:02] both compared (the k check: clip hurt clamp)
+
+[denoiser]
+# Trained GENERATIVELY on the complete train ego networks (paper Eq. 8 / x0 MSE), as PROTEINS.
+seed = 20261218
+architectures = ["mlp"]                  # [students 2026-12-09 23:02] pilot: MLP only, one per k candidate (3);
+                                         # attention later only if worth it (an MLP failure proves nothing about it)
+widths = [64, 128, 256, 128, 256, 128]   # [paper Settings]
+attention_layers = [2]                   # unused while architectures = ["mlp"]
+attention_heads = 4
+epochs = 10000                           # CAP [paper appendix I: 10,000]; the stopping rule may end earlier
+learning_rate = 1e-4                     # [paper appendix I]
+nonfinite_max_skips = 50                 # Decision 4
+
+[denoiser_training]
+# hypstab/collection/cora_ego_denoiser.py. Rule FIXED IN ADVANCE: the kept model = the epoch with the lowest loss on
+# HELD-OUT TRAIN ego networks (fixed t / noise draws); stop after `patience` epochs without improvement or at the cap.
+# Validation / test ego networks are never used for this (their edges are evaluation targets).
+holdout_fraction = 0.1                   # [NO SOURCE]
+holdout_draws = 4                        # [NO SOURCE] fixed draws per hold-out graph (a stable number per check)
+eval_every = 250                         # [NO SOURCE]
+patience = 2000                          # [NO SOURCE] = 8 checks without improvement
+checkpoint_every = 500                   # resume point; a crash loses at most 500 epochs
+size_buckets = 4                         # computation only (5-20 nodes; as PROTEINS' size groups)
+seed = 20261219
+
+[selection]
+# VALIDATION PROTOCOL for the diffusion pilot (students 2026-12-09 23:02), fixed BEFORE any denoiser exists.
+# 1. SEARCH (preliminary finding): 25 validation ego networks x series 0 .. search_series - 1 (= the k-check damages,
+#    same seeds) at k_check.damage_fraction; K repairs; noise seed per (graph, series) shared by every method.
+#    Grid: k {s5, s10, k3} x t* x clip {false, true} for the MLP diffusion AND its noise-only twin (no network).
+#    Rule: drop settings with mean excess similarity > excess_similarity_max (a working threshold chosen for
+#    consistency with PROTEINS, NOT proof that 100 repairs are diverse enough); among the rest, the highest mean
+#    WITHIN-GRAPH FREQUENCY AUC (count of each non-visible pair over the K repairs; removed edges vs true non-edges;
+#    ties count one half). Intervals here are after a search over 30 settings -> preliminary only.
+# 2. CONFIRMATION: the chosen setting, its twin and every baseline on the NEXT confirmation_series series (fixed now)
+#    of the same graphs -> still validation (these graphs were used to choose), NOT a substitute for the test.
+# 3. BASELINES on the same damages and the same m: no_diffusion, clamp (each k), degree_sum, CN, AA, centre,
+#    centre_disconnected (deterministic: ONE repair; return rate = expected value under uniform random tie-breaking,
+#    exact; their ranking AUC is the score AUC, not a frequency AUC); ENCODER + RANDOMNESS = encoder logit +
+#    T x Gumbel noise, top m, K real repairs with recorded seeds; T is chosen on the SEARCH damages by matching the
+#    chosen diffusion setting's mean excess similarity - a LABEL-FREE criterion (it uses only the added pair sets, never
+#    which pairs are removed edges), over gumbel_temperatures; the neighbouring temperatures are reported too
+#    (sensitivity); compared on the CONFIRMATION damages. RANDOM repair = K real uniform repairs with recorded seeds.
+# 4. TIES in a stochastic repair's top m: broken by a random order drawn per repair from its recorded seed (never
+#    node order).
+# 5. REPORTED next to the rule (not gates): return rate (mean over the K repairs), distinct repairs of K, number of
+#    possible repairs C(candidates, m) when <= possible_repairs_cap (else "> cap"), excess similarity per graph and
+#    the graphs that fail the threshold, MMD.
+# 6. MMD (search and confirmation, reported only): reference = the 25 COMPLETE validation ego networks; compared =
+#    repair number mmd_repair_index of every damaged graph; degree / clustering / spectre (realism.py, HypDiff's
+#    gaussian_tv); the damaged graphs themselves as a reference row. MMD is defined for any graph size; a per-graph
+#    measure that is undefined (no true non-edge left) is excluded and counted.
+# 7. UNCERTAINTY: graph-level bootstrap (the series of a graph and the repairs of a damage stay together), the same
+#    resamples for every method; intervals are optimistic (25 graphs, overlapping neighbourhoods; series and repairs
+#    are not independent observations). Overlap inside the validation group is reported with the results.
+# 8. The test ego networks are not read until every setting is fixed.
+search_series = 5
+confirmation_series = 5
+reconstructions = 100                    # [students / advisor] K
+repair_seed = 20261220
+t_star_candidates = [100, 250, 500, 750, 999]   # as PROTEINS
+excess_similarity_max = 0.6              # [students, as PROTEINS; NO SOURCE]
+gumbel_temperatures = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0]   # [NO SOURCE] grid for the label-free matching
+possible_repairs_cap = 1000000
+mmd_repair_index = 0                     # as PROTEINS (first repair per damaged graph)
+bootstrap_samples = 2000
+bootstrap_seed = 20261221
