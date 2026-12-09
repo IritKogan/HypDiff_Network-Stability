@@ -323,6 +323,51 @@ def compare_groups(reference: list[EgoGraph], other: list[EgoGraph]) -> dict[str
     return realism([g.adjacency() for g in reference], [g.adjacency() for g in other])
 
 
+def group_overlap(graphs: list[EgoGraph]) -> dict[str, float]:
+    """Overlap INSIDE one group (allowed, not leakage): graphs of a group may share nodes / edges, so they are
+    not independent examples. node_slots = sum of graph sizes; distinct_nodes = size of their union."""
+    if not graphs:
+        return {"graphs": 0}
+    node_sets = [set(g.nodes.tolist()) for g in graphs]
+    edge_sets = [{tuple(e) for e in g.cora_edges().tolist()} for g in graphs]
+    touching, max_jaccard = 0, []
+    for i, s in enumerate(node_sets):
+        others = [len(s & t) / len(s | t) for j, t in enumerate(node_sets) if j != i]
+        best = max(others) if others else 0.0
+        touching += best > 0
+        max_jaccard.append(best)
+    edge_slots = sum(len(e) for e in edge_sets)
+    distinct_edges = len(set().union(*edge_sets))
+    return {
+        "graphs": len(graphs),
+        "graphs_sharing_a_node_with_another": int(touching),
+        "node_slots": int(sum(len(s) for s in node_sets)),
+        "distinct_nodes": int(len(set().union(*node_sets))),
+        "edge_slots": int(edge_slots),
+        "distinct_edges": int(distinct_edges),
+        "median_max_node_jaccard": float(np.median(max_jaccard)),
+        "max_node_jaccard": float(np.max(max_jaccard)),
+    }
+
+
+def cross_overlap(graphs: list[EgoGraph], earlier: list[EgoGraph]) -> dict[str, int]:
+    """How much a group overlaps an EARLIER group (e.g. the test graphs of a discarded split)."""
+    nodes = set(np.concatenate([g.nodes for g in graphs]).tolist()) if graphs else set()
+    old_nodes = set(np.concatenate([g.nodes for g in earlier]).tolist()) if earlier else set()
+    edges = {tuple(e) for g in graphs for e in g.cora_edges().tolist()}
+    old_edges = {tuple(e) for g in earlier for e in g.cora_edges().tolist()}
+    old_sets = {frozenset(g.nodes.tolist()) for g in earlier}
+    return {
+        "graphs": len(graphs),
+        "identical_graphs": int(sum(frozenset(g.nodes.tolist()) in old_sets for g in graphs)),
+        "graphs_touching_earlier_nodes": int(sum(not old_nodes.isdisjoint(g.nodes.tolist()) for g in graphs)),
+        "distinct_nodes": len(nodes),
+        "shared_nodes": len(nodes & old_nodes),
+        "distinct_edges": len(edges),
+        "shared_edges": len(edges & old_edges),
+    }
+
+
 # --------------------------------------------------------------------------- saving
 
 

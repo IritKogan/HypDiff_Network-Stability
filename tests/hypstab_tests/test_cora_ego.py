@@ -240,3 +240,47 @@ def test_load_edges_npz_and_source_check(tmp_path):
         check_source(3, np.array([[1, 0]]), replace(section, expected_edges=1))   # source > target
     with pytest.raises(ValueError):
         check_source(4, edges, section)                                           # wrong node count
+
+
+# --------------------------------------------------------------------------- overlap
+
+
+def _g(centre, nodes, edges):
+    return EgoGraph(centre=centre, nodes=np.array(nodes), edges=np.array(edges).reshape(-1, 2), unchanged=True)
+
+
+def test_group_overlap_by_hand():
+    a = _g(0, [0, 1, 2], [[0, 1], [1, 2]])          # Cora edges (0,1), (1,2)
+    b = _g(2, [2, 3, 4], [[0, 1], [1, 2]])          # (2,3), (3,4): shares node 2 with a, no edge
+    c = _g(9, [9, 10, 11], [[0, 1]])                # alone
+    o = cora_ego.group_overlap([a, b, c])
+    assert o["graphs_sharing_a_node_with_another"] == 2
+    assert o["node_slots"] == 9 and o["distinct_nodes"] == 8
+    assert o["edge_slots"] == 5 and o["distinct_edges"] == 5
+    assert o["max_node_jaccard"] == pytest.approx(1 / 5)                  # |{2}| / |{0..4}|
+    assert o["median_max_node_jaccard"] == pytest.approx(1 / 5)
+
+
+def test_cross_overlap_by_hand():
+    new = [_g(0, [0, 1, 2], [[0, 1], [1, 2]]), _g(7, [7, 8], [[0, 1]])]
+    old = [_g(1, [0, 1, 2], [[0, 1], [1, 2]]), _g(5, [5, 8], [[0, 1]])]
+    o = cora_ego.cross_overlap(new, old)
+    assert o["identical_graphs"] == 1 and o["graphs_touching_earlier_nodes"] == 2
+    assert o["shared_nodes"] == 4 and o["distinct_nodes"] == 5
+    assert o["shared_edges"] == 2 and o["distinct_edges"] == 3
+
+
+def test_script_never_measures_test_structure(tmp_path, monkeypatch):
+    """structure.json is computed without the test graphs: structure_summary / compare_groups never get them."""
+    import scripts.cora_ego_split as script
+
+    n, edges = toy_graph()
+    split = split_ego_networks(n, edges, EGO, EgoSplitSection(seed=3, test_graphs=6, validation_graphs=4))
+    test_ids = {id(g) for g in split.test}
+    seen = []
+    real_summary, real_compare = script.structure_summary, script.compare_groups
+    monkeypatch.setattr(script, "structure_summary", lambda gs: seen.append(gs) or real_summary(gs))
+    monkeypatch.setattr(script, "compare_groups", lambda a, b: seen.extend([a, b]) or real_compare(a, b))
+    report = script.structure_report(split, seed=0)
+    assert seen and all(id(g) not in test_ids for group in seen for g in group)
+    assert "test" not in report["groups"] and report["test_counts_only"]["graphs"] == 6

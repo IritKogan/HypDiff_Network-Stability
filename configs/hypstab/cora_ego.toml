@@ -29,6 +29,10 @@ exclude_complete_graphs = true           # as PROTEINS (p_e = 1 whatever the mod
 [split]
 # Over NODES: test graphs first, validation graphs sharing no node with them, all their nodes deleted, training
 # graphs built from the rest (hypstab/collection/cora_ego.py).
-seed = 20261210
-test_graphs = 25                         # [NO SOURCE] candidate 25 or 50, to be fixed by the students
-validation_graphs = 25                   # [NO SOURCE] same
+# FINAL SPLIT (students 2026-12-09 18:44): the first split (seed 20261210, 25/25 and 50/50) was DISCARDED because
+# its test graphs' structure had been compared while choosing the sizes; this seed was fixed BEFORE the new split
+# was drawn and is the only one used (no other seeds are tried). Development compares structure with VALIDATION
+# only; the test graphs are evaluated once, after every setting is chosen on validation.
+seed = 20261211
+test_graphs = 25                         # [students 2026-12-09] pilot 25 / 25 [NO SOURCE]
+validation_graphs = 25
