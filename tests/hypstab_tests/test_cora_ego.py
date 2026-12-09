@@ -379,7 +379,7 @@ def test_sweep_smoke_on_a_toy_split(tmp_path):
     assert len(rows) == 3                                       # 2 modes x pe 2, + 1 replicate of the finalist
     assert set(result["references"]) == {"0.3", "0.1"}
     assert set(result["references"]["0.3"]) == {"common_neighbours", "adamic_adar", "spectral", "centre",
-                                              "centre_disconnected"}
+                                              "centre_disconnected", "degree_sum"}
     boot = result["bootstrap"]["0.3"]
     assert {"lap_pe2_r0", "lap_centre_pe2_r0", "centre", "spectral"} <= set(boot["auc"])
     assert "lap_centre_pe2_r0 - centre" in boot["difference"] and boot["graphs"] == 10           # --smoke keeps 10 validation graphs
@@ -441,6 +441,7 @@ def test_bootstrap_by_hand_and_paired():
     assert out["auc"]["b"]["value"] == 0.5
     assert out["difference"]["a - b"] == {"value": 0.5, "ci95": [0.5, 0.5]}
     assert "b - b" not in out["difference"]
+    assert out["within_graph_auc"]["a"]["value"] == 1.0 and out["within_graph_difference"]["a - b"]["value"] == 0.5
 
 
 def test_pair_scores_round_trip(tmp_path):
@@ -471,3 +472,19 @@ def test_centre_disconnected_reference_by_hand():
     pos, neg = cora_ego.reference_pair_scores([g], 0.5, task_seed=11)["centre_disconnected"][0]
     assert pos.tolist() == expect(hidden) and neg.tolist() == expect(negatives)
     assert len(reach) < 5                                   # this task does cut a node off (the case is exercised)
+
+
+def test_degree_sum_reference_and_within_graph_auc_by_hand():
+    from hypstab.collection.encoder import validation_task
+    from hypstab.metrics import roc_auc
+
+    g = cora_ego.EgoCollectionGraph(index=1, node_count=6, edges=np.array([[0, 1], [0, 2], [0, 3], [3, 4], [4, 5]]),
+                                    centre=0)
+    visible, hidden, negatives = validation_task(g, 0.4, 2)
+    degree = np.bincount(visible.ravel(), minlength=6)
+    pos, neg = cora_ego.reference_pair_scores([g], 0.4, task_seed=2)["degree_sum"][0]
+    assert pos.tolist() == [degree[a] + degree[b] for a, b in hidden.tolist()]
+    assert neg.tolist() == [degree[a] + degree[b] for a, b in negatives.tolist()]
+    two = [(np.array([1.0, 2.0]), np.array([0.0])), (np.array([0.0]), np.array([1.0, 2.0]))]
+    assert cora_ego.within_graph_auc(two) == pytest.approx((1.0 + 0.0) / 2)
+    assert cora_ego.pooled_auc(two) == pytest.approx(roc_auc(np.array([1.0, 2.0, 0.0]), np.array([0.0, 1.0, 2.0])))

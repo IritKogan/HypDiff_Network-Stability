@@ -470,7 +470,7 @@ def variant_name(mode: str, pe_dim: int, replicate: int) -> str:
 
 PairScores = list[tuple[np.ndarray, np.ndarray]]     # per graph: (scores of hidden edges, scores of non-edges)
 
-REFERENCE_NAMES = ("common_neighbours", "adamic_adar", "spectral", "centre", "centre_disconnected")
+REFERENCE_NAMES = ("common_neighbours", "adamic_adar", "spectral", "centre", "centre_disconnected", "degree_sum")
 
 
 def encoder_pair_scores(model, graphs: list[EgoCollectionGraph], hidden_fraction: float, task_seed: int,
@@ -501,7 +501,9 @@ def reference_pair_scores(graphs: list[EgoCollectionGraph], hidden_fraction: flo
     common neighbours, Adamic-Adar, spectral (cosine of eigenvectors 2 .. spectral_dim + 1, zero-padded; as PROTEINS)
     "centre" [students 2026-12-09 19:13] = 1 if one end of the pair is the ego centre, else 0; and
     "centre_disconnected" [students 2026-12-09 19:23] = 1 if the pair is (centre, a node with NO path to the centre in
-    the visible graph), else 0 - the rule "a node cut off from the centre was attached to it". Both are judged
+    the visible graph), else 0 - the rule "a node cut off from the centre was attached to it"; and "degree_sum"
+    [students 2026-12-09 22:23, after an EXPLORATORY check by the second chat] = degree(u) + degree(v) in the visible
+    graph ("high degree"). The centre rules are judged
     against the centre-distance features. Their many tied scores are handled by the AUC's tie rule (a tie counts one
     half: hypstab.metrics.roc_auc), never by node order."""
     from hypstab.collection.data import padded_laplacian_eigenvectors
@@ -527,7 +529,8 @@ def reference_pair_scores(graphs: list[EgoCollectionGraph], hidden_fraction: flo
                     "spectral": spectral @ spectral.T,
                     "centre": np.maximum(is_centre[:, None], is_centre[None, :]),
                     "centre_disconnected": np.maximum(is_centre[:, None] * cut_off[None, :],
-                                                      cut_off[:, None] * is_centre[None, :])}
+                                                      cut_off[:, None] * is_centre[None, :]),
+                    "degree_sum": degree[:, None] + degree[None, :]}
         for name in REFERENCE_NAMES:
             m = matrices[name]
             out[name].append((m[hidden[:, 0], hidden[:, 1]], m[negatives[:, 0], negatives[:, 1]]))
@@ -563,6 +566,15 @@ def pooled_auc(scores: PairScores, graphs: np.ndarray | None = None) -> float:
     return roc_auc(np.concatenate([scores[i][0] for i in picks]), np.concatenate([scores[i][1] for i in picks]))
 
 
+def within_graph_auc(scores: PairScores, graphs: np.ndarray | None = None) -> float:
+    """Mean over graphs of each graph's own AUC (hidden edges vs its non-edges): the repair ranks pairs INSIDE one
+    graph, so this is the closer measure; the pooled AUC also compares scores across graphs."""
+    from hypstab.metrics import roc_auc
+
+    picks = range(len(scores)) if graphs is None else graphs
+    return float(np.mean([roc_auc(scores[i][0], scores[i][1]) for i in picks]))
+
+
 def bootstrap_aucs(methods: dict[str, PairScores], compare_to: tuple[str, ...], samples: int,
                    seed: int) -> dict[str, Any]:
     """Graph-level bootstrap (all methods on the SAME resamples of validation graphs): per method the pooled AUC with
@@ -572,23 +584,30 @@ def bootstrap_aucs(methods: dict[str, PairScores], compare_to: tuple[str, ...], 
     graph_count = len(next(iter(methods.values())))
     rng = np.random.default_rng(seed)
     draws = {name: np.empty(samples) for name in names}
+    within = {name: np.empty(samples) for name in names}
     for b in range(samples):
         picks = rng.integers(0, graph_count, size=graph_count)
         for name in names:
             draws[name][b] = pooled_auc(methods[name], picks)
+            within[name][b] = within_graph_auc(methods[name], picks)
 
     def interval(values):
         lo, hi = np.quantile(values, [0.025, 0.975])
         return [float(lo), float(hi)]
 
-    out: dict[str, Any] = {"samples": samples, "graphs": graph_count, "auc": {}, "difference": {}}
+    out: dict[str, Any] = {"samples": samples, "graphs": graph_count, "auc": {}, "difference": {},
+                           "within_graph_auc": {}, "within_graph_difference": {}}
     for name in names:
         out["auc"][name] = {"value": pooled_auc(methods[name]), "ci95": interval(draws[name])}
+        out["within_graph_auc"][name] = {"value": within_graph_auc(methods[name]), "ci95": interval(within[name])}
         for other in compare_to:
             if other != name and other in methods:
-                diff = draws[name] - draws[other]
                 out["difference"][f"{name} - {other}"] = {
-                    "value": out["auc"][name]["value"] - pooled_auc(methods[other]), "ci95": interval(diff)}
+                    "value": out["auc"][name]["value"] - pooled_auc(methods[other]),
+                    "ci95": interval(draws[name] - draws[other])}
+                out["within_graph_difference"][f"{name} - {other}"] = {
+                    "value": out["within_graph_auc"][name]["value"] - within_graph_auc(methods[other]),
+                    "ci95": interval(within[name] - within[other])}
     return out
 
 

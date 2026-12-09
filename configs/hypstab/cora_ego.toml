@@ -6,7 +6,7 @@
 [run]
 name = "cora_ego"
 output_root = "artifacts/hypstab_runs"
-device = "cpu"                           # stage 1 needs no GPU
+device = "auto"                          # cuda when available (stage 1 alone needs no GPU)
 seed = 20261209
 
 [data]
@@ -51,7 +51,12 @@ curvature = 1.0                          # [paper] c = 1 fixed
 #   (one shared column: training graphs are complete 2-hop ego networks, so "further / no path" never occurs in
 #   training and a column of its own would never be trained) [Claude's proposal, NO SOURCE].
 # Graphs with n <= pe_dim: the missing eigenvectors are ZERO columns (as PROTEINS).
-mode = "laplacian_degree"                # set per variant by the sweep; the final choice is written here afterwards
+# CHOSEN 2026-12-09 22:23 (students) by the pre-set rule (best mean 30% AUC over a finalist's 3 replicates):
+# laplacian_degree_centre, pe_dim 4 - 30% AUC 0.689 (0.685-0.694), 10% 0.682; centre vs plain at pe 4 (seed 0):
+# +0.041 [-0.015, +0.098] at 30%, +0.042 [+0.008, +0.082] at 10%. Sweep: GTX 1660 Ti, b73f1ec, clean, 25 validation
+# graphs (zip cora_ego_encoder_sweep.zip). The encoder passed on = replicate 0 (encoder.seed below, variant
+# lap_centre_pe4_r0, 30% AUC 0.694), fixed as a rule BEFORE any later stage (as PROTEINS: lap_tags_pe8_r0).
+mode = "laplacian_degree_centre"
 pe_dim = 4
 pe_augment = "sign"                      # TRAINING only [Dwivedi et al. 2020], as SBM / PROTEINS
 tag_count = 0                            # Cora: no node tags (text excluded)

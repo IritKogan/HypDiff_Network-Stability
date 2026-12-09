@@ -196,7 +196,7 @@ def main(argv: list[str] | None = None) -> dict:
         methods = {row["variant"]: load_pair_scores(run_dir / "variants" / row["variant"] / "pair_scores.npz",
                                                     [fraction])[fraction] for row in rows}
         methods.update(reference_scores[fraction])
-        result["bootstrap"][str(fraction)] = bootstrap_aucs(methods, ("spectral", "centre", "centre_disconnected"),
+        result["bootstrap"][str(fraction)] = bootstrap_aucs(methods, ("spectral", "centre", "centre_disconnected", "degree_sum"),
                                                             sweep_cfg.bootstrap_samples, sweep_cfg.bootstrap_seed)
     (run_dir / "sweep_overview.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"[sweep] best by mean (primary {fractions[0]:.0%}) {result['best_by_mean_primary']}", flush=True)
