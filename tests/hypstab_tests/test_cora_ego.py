@@ -714,3 +714,98 @@ def test_resume_loads_the_checkpoint_on_the_cpu(tmp_path, monkeypatch):
     assert seen == ["cpu"]
     saved = real_load(ck, map_location="cpu", weights_only=False)
     assert saved["noise"].dtype == torch.uint8 and saved["torch_rng"].dtype == torch.uint8
+
+
+# --------------------------------------------------------------------------- selection stage
+
+
+def test_top_m_breaks_ties_by_the_random_rank_not_the_key():
+    from hypstab.collection.cora_ego_select import tie_orders, top_m
+
+    keys = np.array([3, 7, 11, 20])
+    scores = np.zeros((200, 4))                      # all tied -> every repair is a random 2-subset
+    ties = tie_orders(1, 0, 0, 200, 4)
+    added = top_m(scores, keys, 2, ties)
+    assert {tuple(sorted(r)) for r in added.tolist()} == {(3, 7), (3, 11), (3, 20), (7, 11), (7, 20), (11, 20)}
+    first = np.mean(np.isin(added, [3]).any(axis=1))
+    assert 0.35 < first < 0.65                        # ~1/2, not always (key order would give 1.0)
+    # the same seed -> the same tie order for every method
+    assert np.array_equal(ties, tie_orders(1, 0, 0, 200, 4))
+    # a strict score order is never changed by the ties
+    assert top_m(np.array([[0.1, 0.9, 0.5, 0.2]]), keys, 2, ties[:1]).tolist() == [[7, 11]]
+
+
+def test_stochastic_and_deterministic_measures_by_hand():
+    from hypstab.collection.cora_ego_select import deterministic_measures, possible_repairs, stochastic_measures
+
+    keys = np.array([1, 2, 3, 4])
+    is_removed = np.array([True, False, False, False])
+    added = np.array([[1], [1], [2], [1]])            # m = 1, K = 4
+    s = stochastic_measures(added, keys, is_removed, cap=100)
+    # counts 3, 1, 0, 0 -> removed (3) above every non-edge
+    assert s["within_auc"] == 1.0 and s["return_rate"] == 0.75 and s["distinct"] == 2 and s["possible"] == 4
+    assert s["diversity"] == pytest.approx(3 / 6)     # 6 pairs of repairs, 3 identical
+    d = deterministic_measures(np.array([0.9, 0.9, 0.1, 0.0]), is_removed)
+    assert d["within_auc"] == pytest.approx((0.5 + 1 + 1) / 3) and d["return_rate"] == pytest.approx(0.5)
+    assert possible_repairs(30, 5, 1000) is None and possible_repairs(10, 2, 1000) == 45
+
+
+def test_choose_setting_and_match_temperature():
+    from hypstab.collection.cora_ego_select import choose_setting, match_temperature
+
+    means = {"diffusion_a": {"within_auc": 0.70, "excess_similarity": 0.7},
+             "diffusion_b": {"within_auc": 0.65, "excess_similarity": 0.5},
+             "diffusion_c": {"within_auc": 0.60, "excess_similarity": 0.2},
+             "guidance_only_b": {"within_auc": 0.99, "excess_similarity": 0.1},   # twins are not eligible
+             "no_diffusion": {"within_auc": 0.99}}
+    c = choose_setting(means, 0.6)
+    assert c["chosen"] == "diffusion_b" and c["failed_threshold"] == ["diffusion_a"]
+    m = match_temperature({0.01: 0.9, 0.1: 0.55, 1.0: 0.1}, target=0.5)
+    assert m["temperature"] == 0.1 and m["neighbours"] == [0.01, 1.0]
+
+
+def test_bootstrap_graphs_keeps_series_together_and_pairs():
+    from hypstab.collection.cora_ego_select import bootstrap_graphs
+
+    values = {"a": {0: [1.0, 1.0], 1: [0.0, 0.0]}, "b": {0: [0.5, 0.5], 1: [0.0, float("nan")]}}
+    out = bootstrap_graphs(values, [("a", "b")], samples=200, seed=0)
+    assert out["mean"]["a"]["value"] == 0.5 and out["mean"]["b"]["value"] == 0.25
+    assert out["difference"]["a - b"]["value"] == 0.25 and out["dropped"]["b"] == 1
+    lo, hi = out["difference"]["a - b"]["ci95"]
+    assert 0.0 <= lo <= hi <= 0.5
+
+
+def test_select_script_smoke_on_a_toy_split(tmp_path):
+    import torch
+    import scripts.cora_ego_select as select
+    from dataclasses import replace as rep
+    from hypstab.collection.diffusion import build_denoiser
+    from hypstab.training.autoencoder import build_autoencoder
+
+    n, edges = toy_graph(n=1000)
+    split = split_ego_networks(n, edges, CONFIG.ego, CONFIG.split)
+    split_dir = tmp_path / "split"
+    split_dir.mkdir()
+    save_split(split_dir / "ego_split.npz", split)
+    small = rep(CONFIG, encoder=rep(CONFIG.encoder, dim=16))
+    (split_dir / "config.toml").write_text(cora_ego_config_to_toml(small), encoding="utf-8")
+    torch.manual_seed(0)
+    torch.save(build_autoencoder(8, small).state_dict(), tmp_path / "encoder.pt")
+    (tmp_path / "den" / "denoisers").mkdir(parents=True)
+    torch.save(build_denoiser("mlp", 16, small, 0).state_dict(), tmp_path / "den" / "denoisers" / "mlp_L0_s5.pt")
+    common = ["--split", str(split_dir / "ego_split.npz"), "--encoder", str(tmp_path / "encoder.pt"),
+              "--denoisers", str(tmp_path / "den"), "--set", "encoder.dim=16", "--smoke"]
+    search = select.main(["--stage", "search", "--run-dir", str(tmp_path / "search")] + common)
+    names = set(search["means"])
+    assert {"diffusion_mlp_L0_s5_t100_g0_clip0", "guidance_only_s5_t100_g0_clip1", "random", "degree_sum",
+            "no_diffusion", "clamp_s5"} <= names
+    for row in json.loads((tmp_path / "search" / "methods" / "random.json").read_text())["rows"]:
+        assert row["return_rate"] <= 1 and row["distinct"] >= 1
+    if search["choice"]["chosen"] is not None:
+        assert "gumbel" in search["choice"]
+        confirm = select.main(["--stage", "confirm", "--run-dir", str(tmp_path / "confirm"),
+                               "--search-dir", str(tmp_path / "search")] + common)
+        assert confirm["series"] == [1] and search["choice"]["chosen"] in confirm["means"]
+        assert confirm["bootstrap"]["return_rate"]["graphs"] == 4
+    again = select.main(["--stage", "search", "--run-dir", str(tmp_path / "search")] + common)   # resume
+    assert again["choice"] == search["choice"]
