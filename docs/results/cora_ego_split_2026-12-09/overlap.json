@@ -1,0 +1,94 @@
+{
+  "inside_group": {
+    "test": {
+      "graphs": 25,
+      "graphs_sharing_a_node_with_another": 19,
+      "node_slots": 338,
+      "distinct_nodes": 279,
+      "edge_slots": 471,
+      "distinct_edges": 412,
+      "median_max_node_jaccard": 0.1,
+      "max_node_jaccard": 0.5454545454545454
+    },
+    "validation": {
+      "graphs": 25,
+      "graphs_sharing_a_node_with_another": 15,
+      "node_slots": 288,
+      "distinct_nodes": 240,
+      "edge_slots": 407,
+      "distinct_edges": 354,
+      "median_max_node_jaccard": 0.08333333333333333,
+      "max_node_jaccard": 0.8
+    },
+    "train": {
+      "graphs": 886,
+      "graphs_sharing_a_node_with_another": 881,
+      "node_slots": 9583,
+      "distinct_nodes": 1743,
+      "edge_slots": 12140,
+      "distinct_edges": 2873,
+      "median_max_node_jaccard": 0.6666666666666666,
+      "max_node_jaccard": 0.95
+    }
+  },
+  "with_previous_splits": {
+    "/root/claude-science-work/claude-042486f3/cora_ego_split_25/ego_split.npz": {
+      "new_test_vs_old_test_and_validation": {
+        "graphs": 25,
+        "identical_graphs": 2,
+        "graphs_touching_earlier_nodes": 24,
+        "distinct_nodes": 279,
+        "shared_nodes": 112,
+        "distinct_edges": 412,
+        "shared_edges": 132
+      },
+      "new_validation_vs_old_test_and_validation": {
+        "graphs": 25,
+        "identical_graphs": 0,
+        "graphs_touching_earlier_nodes": 17,
+        "distinct_nodes": 240,
+        "shared_nodes": 40,
+        "distinct_edges": 354,
+        "shared_edges": 38
+      },
+      "new_test_vs_old_test": {
+        "graphs": 25,
+        "identical_graphs": 2,
+        "graphs_touching_earlier_nodes": 18,
+        "distinct_nodes": 279,
+        "shared_nodes": 80,
+        "distinct_edges": 412,
+        "shared_edges": 93
+      }
+    },
+    "/root/claude-science-work/claude-042486f3/cora_ego_split_50/ego_split.npz": {
+      "new_test_vs_old_test_and_validation": {
+        "graphs": 25,
+        "identical_graphs": 4,
+        "graphs_touching_earlier_nodes": 25,
+        "distinct_nodes": 279,
+        "shared_nodes": 155,
+        "distinct_edges": 412,
+        "shared_edges": 188
+      },
+      "new_validation_vs_old_test_and_validation": {
+        "graphs": 25,
+        "identical_graphs": 1,
+        "graphs_touching_earlier_nodes": 23,
+        "distinct_nodes": 240,
+        "shared_nodes": 95,
+        "distinct_edges": 354,
+        "shared_edges": 96
+      },
+      "new_test_vs_old_test": {
+        "graphs": 25,
+        "identical_graphs": 3,
+        "graphs_touching_earlier_nodes": 23,
+        "distinct_nodes": 279,
+        "shared_nodes": 114,
+        "distinct_edges": 412,
+        "shared_edges": 136
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "started_utc": "2026-12-09T16:46:34+00:00",
+  "git": {
+    "commit": "503dd7de9d8ce8ead7ad0786802d1a26fbe32468",
+    "dirty": true
+  },
+  "versions": {
+    "python": "3.13.18",
+    "torch": "2.12.0+cu130",
+    "torch_cuda": "13.0",
+    "numpy": "2.4.4",
+    "scipy": "1.17.1",
+    "networkx": "3.6.1",
+    "torch_geometric": "2.8.0.post1",
+    "pandas": "3.0.2",
+    "matplotlib": "3.10.3"
+  },
+  "platform": "Linux-6.18.44-fc-v1422-x86_64-with-glibc2.39",
+  "device": "cpu",
+  "gpu_name": null
+}

@@ -1,0 +1,24 @@
+[run]
+name = "cora_ego"
+output_root = "artifacts/hypstab_runs"
+device = "cpu"
+seed = 20261209
+
+[data]
+dataset = "Cora"
+root = "data"
+download = true
+expected_nodes = 2708
+expected_edges = 5278
+
+[ego]
+radius = 2
+min_nodes = 5
+max_nodes = 20
+damage_fraction = 0.3
+exclude_complete_graphs = true
+
+[split]
+seed = 20261211
+test_graphs = 25
+validation_graphs = 25

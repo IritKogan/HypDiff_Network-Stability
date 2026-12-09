@@ -1,0 +1,10 @@
+{
+  "train_test_shared_nodes": 0,
+  "train_validation_shared_nodes": 0,
+  "test_validation_shared_nodes": 0,
+  "test_edges_in_train": 0,
+  "validation_edges_in_train": 0,
+  "test_pairs_in_train": 0,
+  "validation_pairs_in_train": 0,
+  "train_nodes_held_out": 0
+}
