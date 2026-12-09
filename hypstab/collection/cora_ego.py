@@ -35,6 +35,7 @@ import networkx as nx
 import numpy as np
 
 from hypstab.collection.config import FeaturesSection
+from hypstab.collection.proteins import ProteinsCommunitySection
 from hypstab.collection.realism import realism
 from hypstab.config import (ConfigError, DecoderSection, EncoderSection, GeometrySection, RunSection, _build,
                             _toml_value, config_to_dict)
@@ -135,6 +136,28 @@ class CoraEgoEncoderSweepSection:
 
 
 @dataclass(frozen=True)
+class KCheckSection:
+    """Diagnostic check of the number of communities k WITHOUT a denoiser (students 2026-12-09 22:48): on VALIDATION
+    ego networks only, damaged by `attack` at `damage_fraction` in `series` independent series; clamp_only per k
+    candidate vs the encoder without clamp and the rule baselines on the same damages and the same m. Diagnostic:
+    k is NOT chosen from this check alone."""
+    damage_fraction: float
+    attack: str
+    series: int
+    perturbation_seed: int
+    bootstrap_samples: int
+    bootstrap_seed: int
+
+    def validate(self) -> None:
+        if not 0.0 < self.damage_fraction < 1.0:
+            raise ConfigError("k_check.damage_fraction must be in (0, 1)")
+        if self.attack not in ("random", "targeted_weighted"):
+            raise ConfigError(f"k_check.attack must be random or targeted_weighted, got {self.attack!r}")
+        if self.series < 1 or self.perturbation_seed < 0 or self.bootstrap_seed < 0 or self.bootstrap_samples < 100:
+            raise ConfigError("k_check: series >= 1, seeds >= 0, bootstrap_samples >= 100")
+
+
+@dataclass(frozen=True)
 class CoraEgoConfig:
     run: RunSection
     data: CoraEgoDataSection
@@ -146,6 +169,8 @@ class CoraEgoConfig:
     encoder_validation: CoraEgoEncoderValidationSection
     decoder: DecoderSection
     encoder_sweep: CoraEgoEncoderSweepSection
+    community: "ProteinsCommunitySection"
+    k_check: KCheckSection
 
     def validate(self) -> None:
         for f in fields(self):
@@ -495,17 +520,40 @@ def encoder_pair_scores(model, graphs: list[EgoCollectionGraph], hidden_fraction
     return out
 
 
+RULE_NAMES = ("common_neighbours", "adamic_adar", "centre", "centre_disconnected", "degree_sum")
+
+
+def rule_scores(visible: np.ndarray, node_count: int, centre: int, pairs: np.ndarray) -> dict[str, np.ndarray]:
+    """Scores of `pairs` from the VISIBLE edges only (no learning, never model inputs): common neighbours,
+    Adamic-Adar, "centre" (1 if the pair touches the ego centre), "centre_disconnected" (1 if the pair = centre + a
+    node with no path to the centre) and "degree_sum" (degree(u) + degree(v))."""
+    from scipy.sparse.csgraph import connected_components
+
+    n = node_count
+    visible = np.asarray(visible, dtype=np.int64).reshape(-1, 2)
+    pairs = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    adjacency = np.zeros((n, n))
+    adjacency[visible[:, 0], visible[:, 1]] = adjacency[visible[:, 1], visible[:, 0]] = 1.0
+    degree = adjacency.sum(axis=1)
+    weight = np.where(degree > 1, 1.0 / np.log(np.maximum(degree, 2.0)), 0.0)
+    is_centre = (np.arange(n) == centre).astype(float)
+    _, component = connected_components(adjacency, directed=False)
+    cut_off = (component != component[centre]).astype(float)
+    u, v = pairs[:, 0], pairs[:, 1]
+    return {"common_neighbours": (adjacency @ adjacency)[u, v],
+            "adamic_adar": (adjacency @ (weight[:, None] * adjacency))[u, v],
+            "centre": np.maximum(is_centre[u], is_centre[v]),
+            "centre_disconnected": np.maximum(is_centre[u] * cut_off[v], cut_off[u] * is_centre[v]),
+            "degree_sum": degree[u] + degree[v]}
+
+
 def reference_pair_scores(graphs: list[EgoCollectionGraph], hidden_fraction: float, task_seed: int,
                           spectral_dim: int = 4) -> dict[str, PairScores]:
     """Simple scores on the SAME pairs as the encoder, from the visible edges only (never model inputs):
     common neighbours, Adamic-Adar, spectral (cosine of eigenvectors 2 .. spectral_dim + 1, zero-padded; as PROTEINS)
-    "centre" [students 2026-12-09 19:13] = 1 if one end of the pair is the ego centre, else 0; and
-    "centre_disconnected" [students 2026-12-09 19:23] = 1 if the pair is (centre, a node with NO path to the centre in
-    the visible graph), else 0 - the rule "a node cut off from the centre was attached to it"; and "degree_sum"
-    [students 2026-12-09 22:23, after an EXPLORATORY check by the second chat] = degree(u) + degree(v) in the visible
-    graph ("high degree"). The centre rules are judged
-    against the centre-distance features. Their many tied scores are handled by the AUC's tie rule (a tie counts one
-    half: hypstab.metrics.roc_auc), never by node order."""
+    and the rule_scores ("centre" [students 2026-12-09 19:13], "centre_disconnected" [19:23], "degree_sum" [22:23,
+    after an EXPLORATORY check by the second chat]). Their many tied scores are handled by the AUC's tie rule (a tie
+    counts one half: hypstab.metrics.roc_auc), never by node order."""
     from hypstab.collection.data import padded_laplacian_eigenvectors
     from hypstab.collection.encoder import validation_task
 
@@ -513,27 +561,14 @@ def reference_pair_scores(graphs: list[EgoCollectionGraph], hidden_fraction: flo
     for graph in graphs:
         visible, hidden, negatives = validation_task(graph, hidden_fraction, task_seed)
         n = graph.node_count
-        adjacency = np.zeros((n, n))
-        adjacency[visible[:, 0], visible[:, 1]] = adjacency[visible[:, 1], visible[:, 0]] = 1.0
-        degree = adjacency.sum(axis=1)
-        weight = np.where(degree > 1, 1.0 / np.log(np.maximum(degree, 2.0)), 0.0)
         spectral = padded_laplacian_eigenvectors(visible, n, spectral_dim)
         spectral = spectral / (np.linalg.norm(spectral, axis=1, keepdims=True) + 1e-12)
-        is_centre = (np.arange(n) == graph.centre).astype(float)
-        from scipy.sparse.csgraph import connected_components
-
-        _, component = connected_components(adjacency, directed=False)
-        cut_off = (component != component[graph.centre]).astype(float)   # no path to the centre
-        matrices = {"common_neighbours": adjacency @ adjacency,
-                    "adamic_adar": adjacency @ (weight[:, None] * adjacency),
-                    "spectral": spectral @ spectral.T,
-                    "centre": np.maximum(is_centre[:, None], is_centre[None, :]),
-                    "centre_disconnected": np.maximum(is_centre[:, None] * cut_off[None, :],
-                                                      cut_off[:, None] * is_centre[None, :]),
-                    "degree_sum": degree[:, None] + degree[None, :]}
+        both = np.concatenate([hidden, negatives])
+        rules = rule_scores(visible, n, graph.centre, both)
+        rules["spectral"] = (spectral @ spectral.T)[both[:, 0], both[:, 1]]   # matrix form, as the sweep / PROTEINS
+                                                                               # (float ties: keep identical)
         for name in REFERENCE_NAMES:
-            m = matrices[name]
-            out[name].append((m[hidden[:, 0], hidden[:, 1]], m[negatives[:, 0], negatives[:, 1]]))
+            out[name].append((rules[name][:len(hidden)], rules[name][len(hidden):]))
     return out
 
 
@@ -609,6 +644,62 @@ def bootstrap_aucs(methods: dict[str, PairScores], compare_to: tuple[str, ...], 
                     "value": out["within_graph_auc"][name]["value"] - within_graph_auc(methods[other]),
                     "ci95": interval(within[name] - within[other])}
     return out
+
+
+# --------------------------------------------------------------------------- k check (diagnostic)
+
+
+def k_candidates(section: "ProteinsCommunitySection") -> list[tuple[str, str, int]]:
+    """(name, rule, value): per_size s -> k = max(1, floor(n / s + 0.5)) (rounds halves UP, not Python's round);
+    fixed v -> k = min(v, n). Formula: hypstab.collection.diffusion.community_count."""
+    return ([(f"s{v}", "per_size", v) for v in section.per_size_candidates]
+            + [(f"k{v}fixed", "fixed", v) for v in section.fixed_candidates])
+
+
+def expected_return(scores: np.ndarray, is_removed: np.ndarray, m: int) -> float:
+    """Expected number of removed edges among the m best-scored candidates when TIES ARE BROKEN UNIFORMLY AT RANDOM
+    (exact, no draw, never node order): whole score groups above the cut count fully; the group that straddles the
+    cut contributes (slots left) x (its share of removed edges)."""
+    scores = np.asarray(scores, dtype=float)
+    is_removed = np.asarray(is_removed, dtype=bool)
+    if not 0 <= m <= len(scores):
+        raise ValueError("m must be between 0 and the number of candidates")
+    hits, left = 0.0, m
+    for value in np.unique(scores)[::-1]:
+        if left == 0:
+            break
+        group = scores == value
+        size = int(group.sum())
+        true = int(is_removed[group].sum())
+        take = min(size, left)
+        hits += true * take / size
+        left -= take
+    return hits
+
+
+def damage_diagnostics(visible: np.ndarray, node_count: int) -> dict[str, int]:
+    """How the damaged graph fell apart: connected components, isolated nodes, largest component."""
+    from scipy.sparse.csgraph import connected_components
+
+    visible = np.asarray(visible, dtype=np.int64).reshape(-1, 2)
+    adjacency = np.zeros((node_count, node_count))
+    adjacency[visible[:, 0], visible[:, 1]] = adjacency[visible[:, 1], visible[:, 0]] = 1.0
+    count, labels = connected_components(adjacency, directed=False)
+    return {"components": int(count), "isolated_nodes": int((adjacency.sum(axis=1) == 0).sum()),
+            "largest_component": int(np.bincount(labels).max())}
+
+
+def community_diagnostics(embeddings, latent, k: int, decimals: int = 6) -> dict[str, int]:
+    """distinct_points = distinct encoder points (rounded to `decimals`); used = communities that received a node;
+    empty = k - used; degenerate = every node on its centre (graph_latent's DEGENERATE_STD branch: x0 set to 0)."""
+    import torch
+
+    points = np.round(embeddings.detach().cpu().double().numpy(), decimals)
+    distinct = int(len(np.unique(points, axis=0)))
+    used = int(len(torch.unique(latent.labels)))
+    degenerate = bool(torch.count_nonzero(latent.x0) == 0)
+    return {"k": int(k), "distinct_points": distinct, "used_communities": used, "empty_communities": int(k - used),
+            "k_above_distinct_points": int(k > distinct), "degenerate": int(degenerate)}
 
 
 # --------------------------------------------------------------------------- saving

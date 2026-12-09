@@ -488,3 +488,87 @@ def test_degree_sum_reference_and_within_graph_auc_by_hand():
     two = [(np.array([1.0, 2.0]), np.array([0.0])), (np.array([0.0]), np.array([1.0, 2.0]))]
     assert cora_ego.within_graph_auc(two) == pytest.approx((1.0 + 0.0) / 2)
     assert cora_ego.pooled_auc(two) == pytest.approx(roc_auc(np.array([1.0, 2.0, 0.0]), np.array([0.0, 1.0, 2.0])))
+
+
+# --------------------------------------------------------------------------- k check (diagnostic)
+
+
+def test_community_count_rounds_halves_up_not_python_round():
+    from hypstab.collection.diffusion import community_count
+
+    assert community_count(15, "per_size", 10) == 2          # 1.5 -> 2 (Python round(1.5) = 2 too)
+    assert community_count(25, "per_size", 10) == 3          # 2.5 -> 3 (Python round(2.5) = 2: banker's rounding)
+    assert community_count(12, "per_size", 5) == 2           # 2.4 -> 2
+    assert community_count(4, "per_size", 10) == 1           # 0.4 -> 0 -> at least 1
+    assert community_count(2, "fixed", 3) == 2 and community_count(9, "fixed", 3) == 3
+    assert cora_ego.k_candidates(CONFIG.community) == [("s5", "per_size", 5), ("s10", "per_size", 10),
+                                                       ("k3fixed", "fixed", 3)]
+
+
+def test_expected_return_by_hand():
+    # scores 3, 2, 2, 2, 1 ; removed = first and one of the tied 2s ; m = 2
+    scores = np.array([3.0, 2.0, 2.0, 2.0, 1.0])
+    removed = np.array([True, True, False, False, False])
+    # the 3 is taken (1 hit); one slot left among three tied 2s holding one removed edge -> 1/3
+    assert cora_ego.expected_return(scores, removed, 2) == pytest.approx(1 + 1 / 3)
+    # the order of the tied candidates does not matter
+    assert cora_ego.expected_return(scores[[0, 3, 2, 1, 4]], removed[[0, 3, 2, 1, 4]], 2) == pytest.approx(1 + 1 / 3)
+    assert cora_ego.expected_return(np.zeros(4), np.array([1, 0, 0, 0], bool), 2) == pytest.approx(0.5)  # random
+    assert cora_ego.expected_return(scores, removed, 0) == 0.0
+
+
+def test_damage_and_community_diagnostics_by_hand():
+    import torch
+
+    from hypstab.collection.diffusion import graph_latent
+
+    d = cora_ego.damage_diagnostics(np.array([[0, 1], [1, 2]]), 5)
+    assert d == {"components": 3, "isolated_nodes": 2, "largest_component": 3}
+    # 4 points, two identical pairs -> 2 distinct points; k = 3 must leave a community empty or degenerate
+    emb = torch.tensor([[0.1, 0.0], [0.1, 0.0], [-0.2, 0.1], [-0.2, 0.1]], dtype=torch.float64)
+    latent = graph_latent(emb, 0, 3, CONFIG)
+    diag = cora_ego.community_diagnostics(emb, latent, 3)
+    assert diag["distinct_points"] == 2 and diag["k_above_distinct_points"] == 1
+    assert diag["used_communities"] <= 3 and diag["empty_communities"] == 3 - diag["used_communities"]
+
+
+def test_rule_scores_match_reference_pair_scores():
+    from hypstab.collection.encoder import validation_task
+
+    n, edges = toy_graph()
+    split = split_ego_networks(n, edges, EGO, EgoSplitSection(seed=3, test_graphs=6, validation_graphs=4))
+    graphs = cora_ego.to_collection_graphs(split.train[:10])
+    ref = cora_ego.reference_pair_scores(graphs, 0.3, task_seed=8)
+    for i, g in enumerate(graphs):
+        visible, hidden, _ = validation_task(g, 0.3, 8)
+        rules = cora_ego.rule_scores(visible, g.node_count, g.centre, hidden)
+        for name in cora_ego.RULE_NAMES:
+            assert np.array_equal(rules[name], ref[name][i][0])
+
+
+def test_k_check_script_on_a_toy_split(tmp_path):
+    import torch
+    import scripts.cora_ego_k_check as kcheck
+    from dataclasses import replace as rep
+
+    n, edges = toy_graph(n=1000)
+    split = split_ego_networks(n, edges, CONFIG.ego, CONFIG.split)
+    split_dir = tmp_path / "split"
+    split_dir.mkdir()
+    save_split(split_dir / "ego_split.npz", split)
+    small = rep(CONFIG, encoder=rep(CONFIG.encoder, dim=16))
+    (split_dir / "config.toml").write_text(cora_ego_config_to_toml(small), encoding="utf-8")
+    from hypstab.training.autoencoder import build_autoencoder
+
+    torch.manual_seed(0)
+    torch.save(build_autoencoder(8, small).state_dict(), tmp_path / "encoder.pt")
+    summary = kcheck.main(["--split", str(split_dir / "ego_split.npz"), "--encoder", str(tmp_path / "encoder.pt"),
+                           "--run-dir", str(tmp_path / "run"), "--set", "encoder.dim=16",
+                           "--set", "k_check.series=2", "--set", "k_check.bootstrap_samples=100"])
+    assert summary["damaged_graphs"] == 2 * len(split.validation)
+    methods = set(summary["bootstrap"]["mean"])
+    assert {"no_diffusion", "clamp_s5", "clamp_s10", "clamp_k3fixed", "degree_sum", "random"} <= methods
+    assert summary["bootstrap"]["mean"]["random"]["within_auc"]["value"] == 0.5
+    assert set(summary["community_diagnostics"]) == {"s5", "s10", "k3fixed"}
+    check = json.loads((tmp_path / "run" / "split_check.json").read_text())
+    assert check["test_graphs_not_used"] == len(split.test)
