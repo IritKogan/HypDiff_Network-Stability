@@ -1,0 +1,242 @@
+"""Tests for hypstab/collection/cora_ego.py (Cora ego collection, stage 1). No network access needed."""
+
+from __future__ import annotations
+
+from dataclasses import fields, replace
+from pathlib import Path
+import tomllib
+
+import networkx as nx
+import numpy as np
+import pytest
+
+from hypstab.collection import cora_ego
+from hypstab.collection.cora_ego import (
+    EgoGraph,
+    EgoSection,
+    EgoSplit,
+    EgoSplitSection,
+    SplitError,
+    assert_no_leakage,
+    build_graph,
+    check_source,
+    cora_ego_config_from_dict,
+    cora_ego_config_to_toml,
+    ego_networks,
+    keep_ego,
+    leakage_audit,
+    load_cora_ego_config,
+    load_edges_npz,
+    load_split,
+    save_split,
+    split_ego_networks,
+    structure_summary,
+)
+from hypstab.config import ConfigError
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONFIG_PATH = REPO_ROOT / "configs" / "hypstab" / "cora_ego.toml"
+CONFIG = load_cora_ego_config(CONFIG_PATH)
+EGO = EgoSection(radius=2, min_nodes=5, max_nodes=20, damage_fraction=0.3, exclude_complete_graphs=True)
+
+
+def raw_config() -> dict:
+    with CONFIG_PATH.open("rb") as handle:
+        return tomllib.load(handle)
+
+
+def toy_graph(seed: int = 0, n: int = 240) -> tuple[int, np.ndarray]:
+    """3-regular random graph: every 2-hop ego network has at most 1 + 3 + 6 = 10 nodes."""
+    g = nx.random_regular_graph(3, n, seed=seed)
+    edges = np.array(sorted(tuple(sorted(e)) for e in g.edges), dtype=np.int64)
+    return n, edges
+
+
+# --------------------------------------------------------------------------- config
+
+
+def test_config_file_loads_and_round_trips():
+    assert CONFIG.ego.radius == 2 and CONFIG.ego.max_nodes == 20 and CONFIG.data.expected_edges == 5278
+    again = cora_ego_config_from_dict(tomllib.loads(cora_ego_config_to_toml(CONFIG)))
+    assert again == CONFIG
+
+
+@pytest.mark.parametrize("section,key,value", [
+    ("ego", "radius", 0), ("ego", "min_nodes", 1), ("ego", "max_nodes", 3), ("ego", "damage_fraction", 1.0),
+    ("split", "test_graphs", 0), ("data", "dataset", "CiteSeer")])
+def test_config_rejects_bad_values(section, key, value):
+    raw = raw_config()
+    raw[section][key] = value
+    with pytest.raises(ConfigError):
+        cora_ego_config_from_dict(raw)
+
+
+def test_config_rejects_unknown_and_missing_keys():
+    raw = raw_config()
+    raw["ego"]["features"] = "text"
+    with pytest.raises(ConfigError):
+        cora_ego_config_from_dict(raw)
+    raw = raw_config()
+    del raw["split"]["seed"]
+    with pytest.raises(ConfigError):
+        cora_ego_config_from_dict(raw)
+
+
+# --------------------------------------------------------------------------- ego networks
+
+
+def test_keep_rules():
+    assert keep_ego(5, 4, EGO)                      # floor(0.3 * 4) = 1
+    assert not keep_ego(5, 3, EGO)                  # floor(0.9) = 0: no edge can be removed
+    assert not keep_ego(4, 4, EGO) and not keep_ego(21, 30, EGO)
+    assert not keep_ego(5, 10, EGO)                 # complete K5
+    assert keep_ego(5, 10, replace(EGO, exclude_complete_graphs=False))
+
+
+def test_ego_networks_by_hand():
+    # path 0-1-2-3-4-5-6 plus a separate star 10-(11..14) with an extra edge 11-12
+    edges = np.array([[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6],
+                      [10, 11], [10, 12], [10, 13], [10, 14], [11, 12]])
+    g = build_graph(15, edges)
+    egos = ego_networks(g, EGO)
+    sets = {g_.centre: g_.nodes.tolist() for g_ in egos}
+    # path: radius 2 gives 5 nodes / 4 edges only for centres 2, 3, 4; the star: every centre sees all 5 nodes
+    # (5 edges) -> one graph, kept for the lowest centre (10)
+    assert sets == {2: [0, 1, 2, 3, 4], 3: [1, 2, 3, 4, 5], 4: [2, 3, 4, 5, 6], 10: [10, 11, 12, 13, 14]}
+    star = [e for e in egos if e.centre == 10][0]
+    assert star.edges.tolist() == [[0, 1], [0, 2], [0, 3], [0, 4], [1, 2]]
+    assert star.cora_edges().tolist() == [[10, 11], [10, 12], [10, 13], [10, 14], [11, 12]]
+    assert all(e.unchanged for e in egos)
+
+
+def test_unchanged_flag_against_full_graph():
+    edges = np.array([[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7]])
+    full = build_graph(8, edges)
+    reduced = full.copy()
+    reduced.remove_nodes_from([7])
+    section = replace(EGO, min_nodes=3, damage_fraction=0.5)
+    egos = {e.centre: e for e in ego_networks(reduced, section, full_graph=full)}
+    assert egos[3].unchanged                         # {1..5} in both graphs
+    assert not egos[5].unchanged                     # full {3..7}, reduced {3..6}
+
+
+# --------------------------------------------------------------------------- split and leakage
+
+
+def test_split_has_no_leakage_and_counts():
+    n, edges = toy_graph()
+    split = split_ego_networks(n, edges, EGO, EgoSplitSection(seed=3, test_graphs=6, validation_graphs=4))
+    assert len(split.test) == 6 and len(split.validation) == 4 and len(split.train) > 0
+    audit = assert_no_leakage(split)
+    assert all(v == 0 for v in audit.values())
+    held = set(split.held_out_nodes.tolist())
+    assert held == set(np.concatenate([g.nodes for g in split.test + split.validation]).tolist())
+    # train graphs are ego networks of the graph WITHOUT the held-out nodes
+    remaining = build_graph(n, edges)
+    remaining.remove_nodes_from(held)
+    assert all(cora_ego.ego_node_set(remaining, g.centre, 2) == frozenset(g.nodes.tolist()) for g in split.train)
+    # every test / validation graph is a real ego network of the full graph
+    full = build_graph(n, edges)
+    assert all(cora_ego.ego_node_set(full, g.centre, 2) == frozenset(g.nodes.tolist())
+               for g in split.test + split.validation)
+
+
+def test_split_is_deterministic_and_seed_dependent():
+    n, edges = toy_graph()
+    a = split_ego_networks(n, edges, EGO, EgoSplitSection(seed=3, test_graphs=6, validation_graphs=4))
+    b = split_ego_networks(n, edges, EGO, EgoSplitSection(seed=3, test_graphs=6, validation_graphs=4))
+    c = split_ego_networks(n, edges, EGO, EgoSplitSection(seed=4, test_graphs=6, validation_graphs=4))
+    assert [g.centre for g in a.test] == [g.centre for g in b.test]
+    assert [g.centre for g in a.train] == [g.centre for g in b.train]
+    assert [g.centre for g in a.test] != [g.centre for g in c.test]
+
+
+def test_audit_detects_shared_node_edge_and_pair():
+    n, edges = toy_graph()
+    split = split_ego_networks(n, edges, EGO, EgoSplitSection(seed=3, test_graphs=6, validation_graphs=4))
+    leaked = EgoSplit(test=split.test, validation=split.validation, train=split.train + [split.test[0]],
+                      held_out_nodes=split.held_out_nodes)
+    audit = leakage_audit(leaked)
+    assert audit["train_test_shared_nodes"] == split.test[0].node_count
+    assert audit["test_edges_in_train"] >= len(split.test[0].edges)
+    assert audit["test_pairs_in_train"] >= split.test[0].node_count * (split.test[0].node_count - 1) // 2
+    with pytest.raises(AssertionError):
+        assert_no_leakage(leaked)
+
+
+def test_audit_counts_a_shared_non_edge_pair():
+    # a training graph holding two test nodes WITHOUT their test edge: an edge check alone would miss it
+    test = EgoGraph(centre=0, nodes=np.array([0, 1, 2]), edges=np.array([[0, 1], [1, 2]]), unchanged=True)
+    train = EgoGraph(centre=9, nodes=np.array([0, 2, 9]), edges=np.array([[1, 2]]), unchanged=False)
+    val = EgoGraph(centre=5, nodes=np.array([5, 6]), edges=np.array([[0, 1]]), unchanged=True)
+    audit = leakage_audit(EgoSplit(test=[test], validation=[val], train=[train],
+                                   held_out_nodes=np.array([0, 1, 2, 5, 6])))
+    assert audit["test_edges_in_train"] == 0
+    assert audit["test_pairs_in_train"] == 1 and audit["train_test_shared_nodes"] == 2
+
+
+def test_split_refuses_too_many_graphs():
+    n, edges = toy_graph(n=40)
+    with pytest.raises(SplitError):
+        split_ego_networks(n, edges, EGO, EgoSplitSection(seed=0, test_graphs=1000, validation_graphs=1))
+    with pytest.raises(SplitError):
+        split_ego_networks(n, edges, EGO, EgoSplitSection(seed=0, test_graphs=30, validation_graphs=30))
+
+
+# --------------------------------------------------------------------------- structure, saving, no text
+
+
+def test_structure_summary_by_hand():
+    tri_tail = EgoGraph(centre=0, nodes=np.arange(4), edges=np.array([[0, 1], [0, 2], [1, 2], [2, 3]]),
+                        unchanged=True)
+    s = structure_summary([tri_tail])
+    assert s["graphs"] == 1 and s["nodes"]["mean"] == 4 and s["edges"]["mean"] == 4
+    assert s["density"]["mean"] == pytest.approx(4 / 6)
+    assert s["degree"]["mean"] == pytest.approx(2.0)                     # degrees 2, 2, 3, 1
+    assert s["clustering"]["mean"] == pytest.approx((1 + 1 + 1 / 3 + 0) / 4)
+
+
+def test_save_load_round_trip(tmp_path):
+    n, edges = toy_graph()
+    split = split_ego_networks(n, edges, EGO, EgoSplitSection(seed=3, test_graphs=6, validation_graphs=4))
+    save_split(tmp_path / "s.npz", split)
+    again = load_split(tmp_path / "s.npz")
+    for a, b in zip(split.test + split.validation + split.train, again.test + again.validation + again.train):
+        assert a.centre == b.centre and a.unchanged == b.unchanged
+        assert np.array_equal(a.nodes, b.nodes) and np.array_equal(a.edges, b.edges)
+    assert np.array_equal(split.held_out_nodes, again.held_out_nodes)
+    with np.load(tmp_path / "s.npz") as data:
+        assert not any("feature" in key for key in data.files)
+
+
+def test_no_text_features_are_read(monkeypatch):
+    class NoFeatures:
+        edges = np.array([[0, 1], [1, 2]])
+        class_labels = np.array([0, 1, 2])
+
+        @property
+        def features(self):
+            raise AssertionError("cora_ego must not read the text features")
+
+        @property
+        def node_count(self):
+            raise AssertionError("node_count reads the feature matrix")
+
+    import hypstab.data.graph as graph_module
+
+    monkeypatch.setattr(graph_module, "load_planetoid", lambda *a, **k: NoFeatures())
+    section = replace(CONFIG.data, expected_nodes=3, expected_edges=2)
+    n, edges = cora_ego.load_cora_edges(section)
+    assert n == 3 and edges.tolist() == [[0, 1], [1, 2]]
+    assert "features" not in {f.name for f in fields(EgoGraph)}
+
+
+def test_load_edges_npz_and_source_check(tmp_path):
+    np.savez(tmp_path / "graph.npz", edges=np.array([[0, 1], [1, 2]]), class_labels=np.array([0, 0, 1]))
+    section = replace(CONFIG.data, expected_nodes=3, expected_edges=2)
+    n, edges = load_edges_npz(tmp_path / "graph.npz", section)
+    assert n == 3 and len(edges) == 2
+    with pytest.raises(ValueError):
+        check_source(3, np.array([[1, 0]]), replace(section, expected_edges=1))   # source > target
+    with pytest.raises(ValueError):
+        check_source(4, edges, section)                                           # wrong node count

@@ -1,0 +1,34 @@
+# hypstab - CORA EGO COLLECTION (students 2026-12-09). Stage 1 = ego networks + leakage-free split over nodes +
+# structure comparison (no model). Later stages will add features / encoder / diffusion / repair as for PROTEINS.
+# Every key is required (no hidden defaults); unknown keys are rejected; the resolved file is saved with every run.
+# Source tags: [paper] Fu et al. 2024 (incl. appendices), [students] decided by the students, [NO SOURCE].
+
+[run]
+name = "cora_ego"
+output_root = "artifacts/hypstab_runs"
+device = "cpu"                           # stage 1 needs no GPU
+seed = 20261209
+
+[data]
+# Citation EDGES only: the bag-of-words text features are never read by hypstab/collection/cora_ego.py
+# [students 2026-11-30: "without the text features"].
+dataset = "Cora"
+root = "data"
+download = true
+expected_nodes = 2708                    # Planetoid Cora
+expected_edges = 5278                    # undirected, measured (Decision 2)
+
+[ego]
+radius = 2                               # [students 2026-12-09] (paper "Ego": 3-hop on PubMed; on Cora 3 hops
+                                         # leave only 272 distinct graphs of 5-20 nodes, 2 hops 1009)
+min_nodes = 5                            # [students 2026-12-09] [NO SOURCE]
+max_nodes = 20                           # [paper] Ego: |V| <= 20
+damage_fraction = 0.3                    # keep a graph only if 30% of its edges is >= 1 edge (as PROTEINS)
+exclude_complete_graphs = true           # as PROTEINS (p_e = 1 whatever the model)
+
+[split]
+# Over NODES: test graphs first, validation graphs sharing no node with them, all their nodes deleted, training
+# graphs built from the rest (hypstab/collection/cora_ego.py).
+seed = 20261210
+test_graphs = 25                         # [NO SOURCE] candidate 25 or 50, to be fixed by the students
+validation_graphs = 25                   # [NO SOURCE] same
