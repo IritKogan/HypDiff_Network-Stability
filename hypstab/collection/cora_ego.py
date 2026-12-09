@@ -470,7 +470,7 @@ def variant_name(mode: str, pe_dim: int, replicate: int) -> str:
 
 PairScores = list[tuple[np.ndarray, np.ndarray]]     # per graph: (scores of hidden edges, scores of non-edges)
 
-REFERENCE_NAMES = ("common_neighbours", "adamic_adar", "spectral", "centre")
+REFERENCE_NAMES = ("common_neighbours", "adamic_adar", "spectral", "centre", "centre_disconnected")
 
 
 def encoder_pair_scores(model, graphs: list[EgoCollectionGraph], hidden_fraction: float, task_seed: int,
@@ -499,10 +499,11 @@ def reference_pair_scores(graphs: list[EgoCollectionGraph], hidden_fraction: flo
                           spectral_dim: int = 4) -> dict[str, PairScores]:
     """Simple scores on the SAME pairs as the encoder, from the visible edges only (never model inputs):
     common neighbours, Adamic-Adar, spectral (cosine of eigenvectors 2 .. spectral_dim + 1, zero-padded; as PROTEINS)
-    and "centre" [students 2026-12-09 19:13] = 1 if one end of the pair is the ego centre, else 0 - the rule "a node
-    that lost its edge was attached to the centre", against which the centre-distance features are judged. Its many
-    tied scores are handled by the AUC's tie rule (a tie counts one half: hypstab.metrics.roc_auc), never by node
-    order."""
+    "centre" [students 2026-12-09 19:13] = 1 if one end of the pair is the ego centre, else 0; and
+    "centre_disconnected" [students 2026-12-09 19:23] = 1 if the pair is (centre, a node with NO path to the centre in
+    the visible graph), else 0 - the rule "a node cut off from the centre was attached to it". Both are judged
+    against the centre-distance features. Their many tied scores are handled by the AUC's tie rule (a tie counts one
+    half: hypstab.metrics.roc_auc), never by node order."""
     from hypstab.collection.data import padded_laplacian_eigenvectors
     from hypstab.collection.encoder import validation_task
 
@@ -517,10 +518,16 @@ def reference_pair_scores(graphs: list[EgoCollectionGraph], hidden_fraction: flo
         spectral = padded_laplacian_eigenvectors(visible, n, spectral_dim)
         spectral = spectral / (np.linalg.norm(spectral, axis=1, keepdims=True) + 1e-12)
         is_centre = (np.arange(n) == graph.centre).astype(float)
+        from scipy.sparse.csgraph import connected_components
+
+        _, component = connected_components(adjacency, directed=False)
+        cut_off = (component != component[graph.centre]).astype(float)   # no path to the centre
         matrices = {"common_neighbours": adjacency @ adjacency,
                     "adamic_adar": adjacency @ (weight[:, None] * adjacency),
                     "spectral": spectral @ spectral.T,
-                    "centre": np.maximum(is_centre[:, None], is_centre[None, :])}
+                    "centre": np.maximum(is_centre[:, None], is_centre[None, :]),
+                    "centre_disconnected": np.maximum(is_centre[:, None] * cut_off[None, :],
+                                                      cut_off[:, None] * is_centre[None, :])}
         for name in REFERENCE_NAMES:
             m = matrices[name]
             out[name].append((m[hidden[:, 0], hidden[:, 1]], m[negatives[:, 0], negatives[:, 1]]))

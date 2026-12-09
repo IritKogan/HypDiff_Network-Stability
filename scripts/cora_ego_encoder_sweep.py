@@ -17,10 +17,10 @@ The split file must come from scripts/cora_ego_split.py with the same [ego] / [s
 against the config.toml saved next to it) and must pass the leakage audit again.
 
 Saves in the run directory: config.toml, run_info.json, split_check.json (split file SHA-256, graph counts, audit),
-references.json (common neighbours, Adamic-Adar, spectral, centre on the same pairs, per share), variants/<name>/
+references.json (common neighbours, Adamic-Adar, spectral, centre, centre_disconnected on the same pairs, per share), variants/<name>/
 {encoder.pt, history.json, pair_scores.npz, result.json} (result.json = done marker), sweep_summary.csv,
 sweep_overview.json (per variant: mean / min / max over replicates; "bootstrap": graph-level 95% intervals of every
-AUC and of every variant's paired difference to spectral and to centre, per share).
+AUC and of every variant's paired difference to spectral, centre and centre_disconnected, per share).
 --smoke: 40 train / 10 validation graphs, 5 epochs, pe_dims [2], 2 replicates for 1 finalist (3 trainings).
 """
 
@@ -196,7 +196,7 @@ def main(argv: list[str] | None = None) -> dict:
         methods = {row["variant"]: load_pair_scores(run_dir / "variants" / row["variant"] / "pair_scores.npz",
                                                     [fraction])[fraction] for row in rows}
         methods.update(reference_scores[fraction])
-        result["bootstrap"][str(fraction)] = bootstrap_aucs(methods, ("spectral", "centre"),
+        result["bootstrap"][str(fraction)] = bootstrap_aucs(methods, ("spectral", "centre", "centre_disconnected"),
                                                             sweep_cfg.bootstrap_samples, sweep_cfg.bootstrap_seed)
     (run_dir / "sweep_overview.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"[sweep] best by mean (primary {fractions[0]:.0%}) {result['best_by_mean_primary']}", flush=True)

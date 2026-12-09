@@ -378,7 +378,8 @@ def test_sweep_smoke_on_a_toy_split(tmp_path):
     rows = list((tmp_path / "run" / "variants").iterdir())
     assert len(rows) == 3                                       # 2 modes x pe 2, + 1 replicate of the finalist
     assert set(result["references"]) == {"0.3", "0.1"}
-    assert set(result["references"]["0.3"]) == {"common_neighbours", "adamic_adar", "spectral", "centre"}
+    assert set(result["references"]["0.3"]) == {"common_neighbours", "adamic_adar", "spectral", "centre",
+                                              "centre_disconnected"}
     boot = result["bootstrap"]["0.3"]
     assert {"lap_pe2_r0", "lap_centre_pe2_r0", "centre", "spectral"} <= set(boot["auc"])
     assert "lap_centre_pe2_r0 - centre" in boot["difference"] and boot["graphs"] == 10           # --smoke keeps 10 validation graphs
@@ -450,3 +451,23 @@ def test_pair_scores_round_trip(tmp_path):
     for f in scores:
         for (a, b), (c, d) in zip(scores[f], again[f]):
             assert np.array_equal(a, c) and np.array_equal(b, d)
+
+
+def test_centre_disconnected_reference_by_hand():
+    from hypstab.collection.encoder import validation_task
+
+    # centre 0; 0-1, 1-2, 0-3, 3-4 ; with half of the edges hidden some nodes lose their path to 0
+    g = cora_ego.EgoCollectionGraph(index=3, node_count=5, edges=np.array([[0, 1], [0, 3], [1, 2], [3, 4]]), centre=0)
+    visible, hidden, negatives = validation_task(g, 0.5, 11)
+    reach = {0}
+    changed = True
+    while changed:
+        changed = False
+        for u, v in visible.tolist():
+            if (u in reach) != (v in reach):
+                reach |= {u, v}
+                changed = True
+    expect = lambda pairs: [1.0 if (0 in p and (p[0] + p[1]) not in reach) else 0.0 for p in pairs.tolist()]
+    pos, neg = cora_ego.reference_pair_scores([g], 0.5, task_seed=11)["centre_disconnected"][0]
+    assert pos.tolist() == expect(hidden) and neg.tolist() == expect(negatives)
+    assert len(reach) < 5                                   # this task does cut a node off (the case is exercised)
