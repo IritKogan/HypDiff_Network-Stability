@@ -13,7 +13,11 @@ centre_disconnected, degree_sum), K real uniform random repairs; the pre-set rul
 similarity is closest to the chosen setting's (LABEL-FREE: only the added pair sets are used) -> choice.json.
 CONFIRM (the next confirmation_series series): the chosen setting, its twin, the deterministic baselines, encoder +
 randomness at the chosen temperature and its grid neighbours, random repairs.
-Per method a file methods/<name>.json (per damaged graph measures + MMD) = resume marker; summary.json = means,
+Per method a file methods/<name>.json (per damaged graph measures + MMD) = resume marker, and repairs/<name>.npz =
+every repair itself (key g<graph>_s<series> -> (K, m) local pair keys i * n + j of the added edges; 1 row for a
+deterministic method); damages.npz = the visible / removed edges of every damaged graph (same key form) and node
+counts; inputs.json = SHA-256 of the split, encoder and denoiser files (a resume or confirm with other files is
+refused). summary.json = means,
 graph-level bootstrap (optimistic: 25 overlapping graphs) and paired differences of the chosen setting.
 --smoke: 4 validation graphs, 1 series, K 10, t* 100 only, first k candidate only.
 """
@@ -21,6 +25,7 @@ graph-level bootstrap (optimistic: 25 overlapping graphs) and paired differences
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -117,7 +122,7 @@ def chain_scores(setting: RepairSetting, denoiser, dam: Damaged, s: int, k: int)
 def run_method(name: str, kind: str, dam: Damaged, k: int, reference, scorer) -> dict:
     """kind 'deterministic' -> scorer(s) gives one score vector per graph; 'stochastic' -> (K, P) per graph."""
     sel = dam.config.selection
-    rows, repaired = [], []
+    rows, repaired, repairs = [], [], {}
     for s in dam.series_ids:
         scores = scorer(s)
         for pos, g in enumerate(dam.graphs):
@@ -126,16 +131,45 @@ def run_method(name: str, kind: str, dam: Damaged, k: int, reference, scorer) ->
             ties = tie_orders(sel.repair_seed, g.index, s, k, P)
             if kind == "deterministic":
                 measures = deterministic_measures(scores[pos], it["is_removed"])
-                added0 = top_m(scores[pos][None], it["keys"], m, ties[:1])[0]
+                added_all = top_m(scores[pos][None], it["keys"], m, ties[:1])
+                added0 = added_all[0]
             else:
-                added = top_m(scores[pos], it["keys"], m, ties)
+                added = added_all = top_m(scores[pos], it["keys"], m, ties)
                 measures = stochastic_measures(added, it["keys"], it["is_removed"], sel.possible_repairs_cap)
                 added0 = added[sel.mmd_repair_index]
+            repairs[f"g{g.index}_s{s}"] = np.asarray(added_all, dtype=np.int64)   # (K or 1, m) local pair keys
             rows.append({"graph": int(g.index), "series": int(s), "nodes": g.node_count, "m": m, "candidates": P,
                          **measures})
             keys = np.concatenate([pair_keys(it["visible"], g.node_count), added0])
             repaired.append(adjacency_from_keys(keys, g.node_count))
-    return {"method": name, "kind": kind, "rows": rows, "mmd": realism(reference, repaired)}
+    return {"method": name, "kind": kind, "rows": rows, "mmd": realism(reference, repaired)}, repairs
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def check_inputs(run_dir: Path, inputs: dict) -> None:
+    """inputs.json = SHA-256 of the split, encoder and denoisers; a resume with other model files is refused."""
+    path = run_dir / "inputs.json"
+    if path.exists():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["sha256"] != inputs["sha256"]:
+            raise SystemExit(f"{run_dir} was started with DIFFERENT input files: {saved['sha256']} vs "
+                             f"{inputs['sha256']}; use another --run-dir")
+    else:
+        path.write_text(json.dumps(inputs, indent=2), encoding="utf-8")
+
+
+def save_damages(path: Path, dam) -> None:
+    """The visible and removed edges (local pair keys) of every damaged graph, so the repairs can be rebuilt."""
+    arrays = {}
+    for (s, pos), it in dam.items.items():
+        g = dam.graphs[pos]
+        arrays[f"g{g.index}_s{s}_visible"] = pair_keys(it["visible"], g.node_count)
+        arrays[f"g{g.index}_s{s}_removed"] = pair_keys(it["removed"], g.node_count)
+        arrays[f"g{g.index}_nodes"] = np.int64(g.node_count)
+    np.savez_compressed(path, **arrays)
 
 
 CANDIDATES: dict[str, tuple[str, int]] = {}
@@ -193,6 +227,11 @@ def main(argv: list[str] | None = None) -> dict:
         model = build_denoiser("mlp", config.encoder.dim, config, 0)
         model.load_state_dict(torch.load(Path(args.denoisers) / "denoisers" / f"mlp_L0_{cand}.pt", map_location=device))
         denoisers[cand] = model.to(device).eval()
+    inputs = {"split": str(args.split), "encoder": str(args.encoder), "denoisers": str(args.denoisers),
+              "sha256": {"split": file_sha256(Path(args.split)), "encoder": file_sha256(Path(args.encoder)),
+                         **{f"denoiser_{c}": file_sha256(Path(args.denoisers) / "denoisers" / f"mlp_L0_{c}.pt")
+                            for c in CANDIDATES}}}
+    check_inputs(run_dir, inputs)
 
     if args.stage == "search":
         series_ids = list(range(sel.search_series))
@@ -202,12 +241,17 @@ def main(argv: list[str] | None = None) -> dict:
     if args.stage == "confirm":
         if not args.search_dir:
             raise SystemExit("--stage confirm needs --search-dir")
+        searched = json.loads((Path(args.search_dir) / "inputs.json").read_text(encoding="utf-8"))
+        if searched["sha256"] != inputs["sha256"]:
+            raise SystemExit("the search run used DIFFERENT split / encoder / denoiser files than this confirm run")
         choice = json.loads((Path(args.search_dir) / "choice.json").read_text(encoding="utf-8"))
         if choice["chosen"] is None:
             raise SystemExit("the search chose no setting (none passed the diversity threshold); nothing to confirm")
     dam = Damaged(graphs, series_ids, config, encoder, device)
     k = sel.reconstructions
     (run_dir / "methods").mkdir(exist_ok=True)
+    (run_dir / "repairs").mkdir(exist_ok=True)
+    save_damages(run_dir / "damages.npz", dam)
     print(f"[select {args.stage}] run dir {run_dir} device {device}; {len(graphs)} validation graphs x series "
           f"{series_ids}; K {k}; test not used", flush=True)
 
@@ -218,11 +262,13 @@ def main(argv: list[str] | None = None) -> dict:
 
     def run(name, kind, scorer):
         path = run_dir / "methods" / f"{name}.json"
-        if path.exists():
+        repairs_path = run_dir / "repairs" / f"{name}.npz"
+        if path.exists() and repairs_path.exists():
             return json.loads(path.read_text(encoding="utf-8"))
         start = time.time()
-        result = run_method(name, kind, dam, k, reference, scorer)
+        result, repairs = run_method(name, kind, dam, k, reference, scorer)
         result["seconds"] = round(time.time() - start, 1)
+        np.savez_compressed(repairs_path, **repairs)       # written before the json: the json is the resume marker
         path.write_text(json.dumps(result), encoding="utf-8")
         print(f"[select {args.stage}] {name}: {means_of(result)} ({result['seconds']} s)", flush=True)
         return result

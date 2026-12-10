@@ -809,3 +809,19 @@ def test_select_script_smoke_on_a_toy_split(tmp_path):
         assert confirm["bootstrap"]["return_rate"]["graphs"] == 4
     again = select.main(["--stage", "search", "--run-dir", str(tmp_path / "search")] + common)   # resume
     assert again["choice"] == search["choice"]
+    # the repairs themselves are saved and rebuild the measures
+    rep_ = np.load(tmp_path / "search" / "repairs" / "random.npz")
+    dam_ = np.load(tmp_path / "search" / "damages.npz")
+    rows = json.loads((tmp_path / "search" / "methods" / "random.json").read_text())["rows"]
+    for row in rows:
+        added = rep_[f"g{row['graph']}_s{row['series']}"]
+        removed = dam_[f"g{row['graph']}_s{row['series']}_removed"]
+        assert added.shape == (10, row["m"]) and len(removed) == row["m"]
+        assert not np.isin(added, dam_[f"g{row['graph']}_s{row['series']}_visible"]).any()
+        assert np.isin(added, removed).mean() == pytest.approx(row["return_rate"])
+    assert np.load(tmp_path / "search" / "repairs" / "degree_sum.npz")[f"g{rows[0]['graph']}_s0"].shape[0] == 1
+    # other model files in the same run dir are refused
+    torch.manual_seed(1)
+    torch.save(build_denoiser("mlp", 16, small, 0).state_dict(), tmp_path / "den" / "denoisers" / "mlp_L0_s5.pt")
+    with pytest.raises(SystemExit, match="DIFFERENT input files"):
+        select.main(["--stage", "search", "--run-dir", str(tmp_path / "search")] + common)
