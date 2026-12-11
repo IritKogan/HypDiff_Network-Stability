@@ -166,6 +166,26 @@ def community_count(node_count: int, rule: str, section: CommunitiesSection) -> 
 
 
 @dataclass(frozen=True)
+class EncoderTrainingSection:
+    train_series: int
+    max_centres_per_damage: int
+    val_series: int
+    val_max_centres_per_damage: int
+    report_levels: tuple[float, ...]
+    primary_level: float
+    batch_max_nodes: int
+    example_seed: int
+    tie_seed: int
+
+    def validate(self) -> None:
+        if min(self.train_series, self.max_centres_per_damage, self.val_series, self.val_max_centres_per_damage,
+               self.batch_max_nodes) < 1 or self.example_seed < 0 or self.tie_seed < 0:
+            raise ConfigError("encoder_training: counts >= 1, seeds >= 0")
+        if self.primary_level not in self.report_levels:
+            raise ConfigError("encoder_training.primary_level must be one of report_levels")
+
+
+@dataclass(frozen=True)
 class BenchmarkSection:
     group: str
     attack: str
@@ -209,6 +229,7 @@ class HepthConfig:
     geometry: GeometrySection
     encoder: EncoderSection
     decoder: DecoderSection
+    encoder_training: EncoderTrainingSection
     benchmark: BenchmarkSection
 
     def validate(self) -> None:
@@ -218,6 +239,10 @@ class HepthConfig:
             raise ConfigError("features: mode laplacian_degree_centre_sparse, tag_count 0 (structure only, no text)")
         if self.benchmark.level not in self.damage.levels or self.benchmark.attack not in self.damage.attacks:
             raise ConfigError("benchmark.level / attack must be among damage.levels / attacks")
+        if any(level not in self.damage.levels for level in self.encoder_training.report_levels):
+            raise ConfigError("encoder_training.report_levels must be among damage.levels")
+        if self.encoder.edge_drop_mode != "none":
+            raise ConfigError("encoder.edge_drop_mode must be none: the HepTh examples ARE the damage")
         if self.benchmark.series_index >= self.damage.series:
             raise ConfigError("benchmark.series_index must be < damage.series")
 

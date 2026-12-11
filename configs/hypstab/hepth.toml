@@ -75,8 +75,8 @@ activation = "relu"
 final_activation = "relu"
 dropout = 0.2
 bias = false
-max_epochs = 2000
-patience = 200
+max_epochs = 300                         # one epoch = one pass over all training examples [NO SOURCE]
+patience = 30                            # epochs without a better validation recovery [NO SOURCE]
 learning_rate = 0.001
 weight_decay = 1e-5
 negatives_per_positive = 1
@@ -89,6 +89,19 @@ edge_drop_loss = "dropped"
 [decoder]
 fermi_dirac_r = 2.0
 fermi_dirac_t = 1.0
+
+[encoder_training]
+# Encoder trained for the recovery task on damaged TRAINING windows (students + second chat 2026-12-11); the same
+# encoder = the "encoder only" baseline and, later, the frozen encoder of the conditional diffusion.
+train_series = 5                         # damages per training window; attacks alternate, level uniform [NO SOURCE]
+max_centres_per_damage = 100             # centres drawn uniformly per damage (memory / time) [NO SOURCE]
+val_series = 2                           # validation damages per window and attack [students 2026-12-11]
+val_max_centres_per_damage = 300         # [NO SOURCE]
+report_levels = [0.1, 0.2, 0.3]
+primary_level = 0.3                      # early stopping on the 30 % validation recovery [students]
+batch_max_nodes = 60000                  # nodes per block-diagonal batch [NO SOURCE]
+example_seed = 20261216
+tie_seed = 20261217                      # tie-break of the realised repair (recorded)
 
 [benchmark]
 group = "validation"                     # never test
