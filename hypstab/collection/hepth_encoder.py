@@ -67,8 +67,9 @@ def build_examples(cit: H.Citations, split: H.TimeSplit, config, group: str, lim
                    centre_cap: int | None = None) -> tuple[list[Example], dict]:
     """Examples of one group (train / validation) with features; leakage checks on every example.
 
-    train: windows starting before encoder_training.train_first_year are left out (listed in the stats); every kept
-    window gets attacks x levels x train_series_per_combination damages (balanced, one series index each).
+    train: windows starting before encoder_training.train_first_year are left out as EXAMPLES (listed in the stats;
+    their papers and citations stay in the history of later windows); every kept window gets attacks x
+    train_series_per_combination series, each damaged at every level (levels nested, balanced).
     validation: attacks x val_series x report_levels (levels nested inside a series).
     At most max_centres_per_damage (val_max_centres_per_damage) centres per damage, drawn uniformly: results are on
     the SAMPLED centres (eligible and sampled counts are recorded per damage).
@@ -95,12 +96,10 @@ def build_examples(cit: H.Citations, split: H.TimeSplit, config, group: str, lim
         end = min(start + months - 1, hi)
         window = H.build_window(cit, start, end)                    # data up to the end of THIS window only
         if group == "train":
-            plan, series = [], 0
-            for attack in config.damage.attacks:
-                for level in config.damage.levels:
-                    for _ in range(et.train_series_per_combination):
-                        plan.append((attack, series, float(level)))
-                        series += 1
+            # levels NESTED inside a series, as the protocol (one removal order per attack x series; 10 % within
+            # 20 % within 30 %); balanced: every attack x level appears train_series_per_combination times
+            plan = [(attack, series, float(level)) for attack in config.damage.attacks
+                    for series in range(et.train_series_per_combination) for level in config.damage.levels]
             cap = et.max_centres_per_damage
         else:
             plan = [(a, s, lv) for a in config.damage.attacks for s in range(et.val_series) for lv in et.report_levels]
@@ -281,16 +280,19 @@ def train_encoder(train_ex: list[Example], val_ex: list[Example], config, device
     best, best_epoch, best_state = -np.inf, -1, None
     first_epoch = 0
     if resume:
-        state = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        # loaded on the CPU: the random-generator states must stay CPU ByteTensors (map_location=cuda would move them
+        # and torch.set_rng_state would fail on a GPU resume - second chat 2026-12-11); load_state_dict moves the
+        # model / optimizer tensors to the model's device
+        state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         history, best, best_epoch, best_state = state["history"], state["best"], state["best_epoch"], state["best_state"]
         order_rng.bit_generator.state = state["order_rng"]
         if sign_rng is not None:
             sign_rng.bit_generator.state = state["sign_rng"]
-        torch.set_rng_state(state["torch_rng"])
+        torch.set_rng_state(state["torch_rng"].cpu())
         if state.get("cuda_rng") is not None and torch.cuda.is_available():
-            torch.cuda.set_rng_state_all(state["cuda_rng"])
+            torch.cuda.set_rng_state_all([r.cpu() for r in state["cuda_rng"]])
         first_epoch = state["epoch"] + 1
         log(f"[hepth encoder] resumed after epoch {state['epoch']}")
     for epoch in range(first_epoch, enc.max_epochs):
@@ -327,7 +329,8 @@ def train_encoder(train_ex: list[Example], val_ex: list[Example], config, device
                           "order_rng": order_rng.bit_generator.state,
                           "sign_rng": None if sign_rng is None else sign_rng.bit_generator.state,
                           "torch_rng": torch.get_rng_state(),
-                          "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None},
+                          "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                          "device": str(device)},
                          checkpoint_path)
         if epoch - best_epoch >= enc.patience:
             break

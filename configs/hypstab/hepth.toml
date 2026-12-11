@@ -93,11 +93,13 @@ fermi_dirac_t = 1.0
 [encoder_training]
 # Encoder trained for the recovery task on damaged TRAINING windows (students + second chat 2026-12-11); the same
 # encoder = the "encoder only" baseline and, later, the frozen encoder of the conditional diffusion.
-train_first_year = 1996                  # PROPOSAL (awaiting the students): the first year whose training windows
-                                         # all keep >= 80 % of the removed citations inside the neighbourhood under
-                                         # both attacks (30 %, series 0; docs/results/hepth_feasibility_*/
-                                         # train_window_coverage.csv); threshold 0.80 [NO SOURCE]
-train_series_per_combination = 1        # damages per window = 2 attacks x 3 levels x 1 (balanced) [second chat]
+train_first_year = 1996                  # [students 2026-12-11, pilot decision, to be revisited] the first year whose
+                                         # training windows all keep >= 80 % of the removed citations inside the
+                                         # neighbourhood under both attacks (ONE measurement: 30 %, series 0;
+                                         # docs/results/hepth_feasibility_*/train_window_coverage.csv); threshold 0.80
+                                         # [NO SOURCE]. Earlier papers stay in the history of later windows.
+train_series_per_combination = 1        # series per attack per window; each series damaged at every level
+                                         # (nested, balanced: 2 attacks x 3 levels) [second chat]
 max_centres_per_damage = 100             # centres drawn uniformly per damage (memory / time) [NO SOURCE]
 val_series = 2                           # validation damages per window and attack [students 2026-12-11]
 val_max_centres_per_damage = 100         # [NO SOURCE] (300 would hold ~4 GB of neighbourhood arrays)

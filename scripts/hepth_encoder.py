@@ -101,23 +101,29 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     if (run_dir / "encoder.pt").exists():
         raise SystemExit(f"{run_dir} already holds a trained encoder; choose another --run-dir")
+    import hashlib
+    data_sha = hashlib.sha256(Path(config.data.edges_path).read_bytes()).hexdigest()
     toml_text = H.hepth_config_to_toml(config)
+    device = resolve_device(config.run.device)
+    info = {"git": git_info(), "versions": library_versions(), "device": str(device), "smoke": args.smoke,
+            "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None, "argv": sys.argv,
+            "data_sha256": data_sha}
     if args.resume:
+        # every check BEFORE anything is written: the interrupted run's records are never overwritten
         if not (run_dir / "checkpoint.pt").exists():
             raise SystemExit(f"--resume: no checkpoint.pt in {run_dir}")
         if (run_dir / "config.toml").read_text(encoding="utf-8") != toml_text:
             raise SystemExit("--resume: the config differs from the interrupted run's config.toml")
-    elif (run_dir / "checkpoint.pt").exists():
-        raise SystemExit(f"{run_dir} holds an interrupted run; use --resume or another --run-dir")
-    (run_dir / "config.toml").write_text(toml_text, encoding="utf-8")
-    device = resolve_device(config.run.device)
-    info = {"git": git_info(), "versions": library_versions(), "device": str(device), "smoke": args.smoke,
-            "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None, "argv": sys.argv}
-    (run_dir / "run_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
-
-    import hashlib
-    info["data_sha256"] = hashlib.sha256(Path(config.data.edges_path).read_bytes()).hexdigest()
-    (run_dir / "run_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+        first = json.loads((run_dir / "run_info.json").read_text(encoding="utf-8"))
+        if first.get("data_sha256") != data_sha:
+            raise SystemExit("--resume: the data file differs from the interrupted run's (SHA-256)")
+        number = len(list(run_dir.glob("run_info_resume_*.json"))) + 1
+        (run_dir / f"run_info_resume_{number}.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    else:
+        if (run_dir / "checkpoint.pt").exists():
+            raise SystemExit(f"{run_dir} holds an interrupted run; use --resume or another --run-dir")
+        (run_dir / "config.toml").write_text(toml_text, encoding="utf-8")
+        (run_dir / "run_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     start = time.time()
     cit = H.load_hepth(config.data)
     split = H.chronological_split(cit.month, config.split)
@@ -125,7 +131,7 @@ def main() -> None:
     train_ex, train_stats = HE.build_examples(cit, split, config, "train", **limits)
     limits_val = dict(limit_windows=1, centre_cap=10) if args.smoke else {}
     val_ex, val_stats = HE.build_examples(cit, split, config, "validation", **limits_val)
-    stats = {"data": {"path": config.data.edges_path, "sha256": info["data_sha256"],
+    stats = {"data": {"path": config.data.edges_path, "sha256": data_sha,
                       "source": "SNAP cit-HepTh (https://snap.stanford.edu/data/cit-HepTh.html)"},
              "citations": cit.stats, "split": vars(split), "train_first_year": config.encoder_training.train_first_year,
              "train": train_stats, "validation": val_stats, "seconds_to_build": time.time() - start,

@@ -165,3 +165,39 @@ def test_resume_gives_the_same_run(setup, tmp_path):
     assert h_straight["best_epoch"] == h_resumed["best_epoch"]
     for a, b in zip(straight.state_dict().values(), resumed.state_dict().values()):
         assert torch.equal(a, b)
+
+
+def test_training_levels_are_nested_inside_a_series(setup):
+    cit, config, split, train, val, tstats, vstats = setup
+    by = {}
+    for d in tstats["per_damage"]:
+        by.setdefault((d["window"], d["attack"], d["series"]), set()).add(d["level"])
+    assert all(levels == set(config.damage.levels) for levels in by.values())   # every level in every series
+    wi = tstats["windows_used"][0]["window"]
+    start = H.window_starts(split, "train", config.window.months)[wi]
+    window = H.build_window(cit, start, min(start + config.window.months - 1, split.train_end))
+    for attack in config.damage.attacks:
+        order = H.damage_order(window, attack, config.damage, wi, 0)[0]
+        masks = [H.removed_mask(window, order, lv) for lv in config.damage.levels]
+        assert all((masks[i] <= masks[i + 1]).all() for i in range(len(masks) - 1))
+        for e in train:                    # the examples carry exactly these removed citations
+            if e.window == wi and e.attack == attack:
+                mask = masks[list(config.damage.levels).index(e.level)]
+                own = window.target_keys[mask & (window.target_owner == e.ex.centre)]
+                assert np.array_equal(np.sort(own), np.sort(e.removed_keys))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU (run on the GPU laptop)")
+def test_resume_on_cuda(setup, tmp_path):
+    cit, config, split, train, val, *_ = setup
+    import dataclasses
+    four = dataclasses.replace(config, encoder=dataclasses.replace(config.encoder, max_epochs=4, patience=10))
+    two = dataclasses.replace(config, encoder=dataclasses.replace(config.encoder, max_epochs=2, patience=10))
+    ckpt = tmp_path / "checkpoint.pt"
+    _, h_straight = HE.train_encoder(train, val, four, "cuda", log=lambda m: None)
+    HE.train_encoder(train, val, two, "cuda", log=lambda m: None, checkpoint_path=ckpt)
+    _, h_resumed = HE.train_encoder(train, val, four, "cuda", log=lambda m: None, checkpoint_path=ckpt, resume=True)
+    assert len(h_resumed["history"]) == len(h_straight["history"])
+    # CUDA kernels are not bit-reproducible (project notes): compare losses closely, not exactly
+    assert np.allclose([h["train_loss"] for h in h_straight["history"]],
+                       [h["train_loss"] for h in h_resumed["history"]], rtol=1e-3)
