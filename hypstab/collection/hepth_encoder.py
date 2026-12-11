@@ -25,6 +25,7 @@ random).
 from __future__ import annotations
 
 import copy
+import dataclasses
 from dataclasses import dataclass
 from typing import Any
 
@@ -65,27 +66,41 @@ def _choose_centres(centres: np.ndarray, cap: int, seed: list[int]) -> np.ndarra
 def build_examples(cit: H.Citations, split: H.TimeSplit, config, group: str, limit_windows: int | None = None,
                    centre_cap: int | None = None) -> tuple[list[Example], dict]:
     """Examples of one group (train / validation) with features; leakage checks on every example.
-    limit_windows (smoke runs) keeps the LAST windows of the group (the first training windows of HepTh, 1992, have
-    almost no history); window indices and seeds are those of the full run."""
+
+    train: windows starting before encoder_training.train_first_year are left out (listed in the stats); every kept
+    window gets attacks x levels x train_series_per_combination damages (balanced, one series index each).
+    validation: attacks x val_series x report_levels (levels nested inside a series).
+    At most max_centres_per_damage (val_max_centres_per_damage) centres per damage, drawn uniformly: results are on
+    the SAMPLED centres (eligible and sampled counts are recorded per damage).
+    limit_windows (smoke runs) keeps the LAST windows of the group; window indices and seeds are those of the full
+    run."""
     et = config.encoder_training
     f, months = config.features, config.window.months
     examples: list[Example] = []
-    stats = {"examples": 0, "no_covered_positive": 0, "removed": 0, "covered": 0, "neutral_candidates": 0,
-             "fewer_candidates_than_m": 0, "nodes": []}
+    stats: dict[str, Any] = {"examples": 0, "no_covered_positive": 0, "removed": 0, "covered": 0,
+                             "neutral_candidates": 0, "fewer_candidates_than_m": 0, "array_bytes": 0,
+                             "windows_used": [], "windows_left_out": [], "per_damage": []}
+    nodes_all: list[int] = []
     starts = H.window_starts(split, group, months)
     keep = range(len(starts)) if limit_windows is None else range(max(0, len(starts) - limit_windows), len(starts))
     lo, hi = split.bounds(group)
     for wi, start in enumerate(starts):        # wi = position in the FULL window list (seeds do not move)
+        label = f"{start // 12}-{start % 12 + 1:02d}"
+        if group == "train" and start // 12 < et.train_first_year:
+            stats["windows_left_out"].append({"window": wi, "start": label, "reason": "before train_first_year"})
+            continue
         if wi not in keep:
             continue
+        stats["windows_used"].append({"window": wi, "start": label})
         end = min(start + months - 1, hi)
         window = H.build_window(cit, start, end)                    # data up to the end of THIS window only
         if group == "train":
-            plan = []
-            for s in range(et.train_series):
-                rng = np.random.default_rng([et.example_seed, wi, s])
-                plan.append((config.damage.attacks[s % len(config.damage.attacks)], s,
-                             float(rng.choice(config.damage.levels))))
+            plan, series = [], 0
+            for attack in config.damage.attacks:
+                for level in config.damage.levels:
+                    for _ in range(et.train_series_per_combination):
+                        plan.append((attack, series, float(level)))
+                        series += 1
             cap = et.max_centres_per_damage
         else:
             plan = [(a, s, lv) for a in config.damage.attacks for s in range(et.val_series) for lv in et.report_levels]
@@ -100,12 +115,18 @@ def build_examples(cit: H.Citations, split: H.TimeSplit, config, group: str, lim
             owners = np.unique(window.target_owner[removed])
             chosen = _choose_centres(owners, cap, [et.example_seed, CENTRE_STREAM, wi, H.ATTACKS.index(attack),
                                                    series, int(round(level * 1000))])
+            stats["per_damage"].append({"window": wi, "start": label, "attack": attack, "series": series,
+                                        "level": level, "eligible_centres": int(len(owners)),
+                                        "sampled_centres": int(len(chosen))})
             for centre in chosen:
                 ex = H.centre_example(window, removed, adjacency, int(centre), config.neighbourhood.radius)
                 H.check_example(window, removed, ex)
                 feats = node_features(ex.edges, len(ex.nodes), f.mode, f.pe_dim, centre=ex.centre_local,
                                       **config.eigensolver.kwargs())
                 own = window.target_keys[removed & (window.target_owner == centre)]
+                # stored compactly (int32 local indices: a neighbourhood has < 2**31 nodes); memory measured in the
+                # stats (array_bytes)
+                ex = dataclasses.replace(ex, edges=ex.edges.astype(np.int32), candidates=ex.candidates.astype(np.int32))
                 examples.append(Example(wi, attack, level, series, ex, feats, own, window.node_count))
                 stats["examples"] += 1
                 stats["no_covered_positive"] += int((ex.label == 1).sum() == 0)
@@ -113,10 +134,16 @@ def build_examples(cit: H.Citations, split: H.TimeSplit, config, group: str, lim
                 stats["covered"] += int((ex.label == 1).sum())
                 stats["neutral_candidates"] += int((ex.label == -1).sum())
                 stats["fewer_candidates_than_m"] += int(len(ex.candidates) < ex.m)
-                stats["nodes"].append(len(ex.nodes))
-    nodes = np.array(stats.pop("nodes") or [0])
+                stats["array_bytes"] += int(ex.edges.nbytes + ex.candidates.nbytes + ex.label.nbytes + ex.nodes.nbytes
+                                            + feats.element_size() * feats.nelement() + own.nbytes)
+                nodes_all.append(len(ex.nodes))
+    nodes = np.array(nodes_all or [0])
     stats["nodes_quantiles"] = {q: float(np.quantile(nodes, q)) for q in (0.5, 0.9, 1.0)}
     stats["coverage"] = stats["covered"] / max(stats["removed"], 1)
+    combos: dict[str, int] = {}
+    for d in stats["per_damage"]:
+        combos[f"{d['attack']}|{d['level']}"] = combos.get(f"{d['attack']}|{d['level']}", 0) + 1
+    stats["damages_per_attack_level"] = combos
     return examples, stats
 
 
@@ -147,7 +174,7 @@ def encode_batch(model, examples: list[Example], idx: list[int], config, device,
             x[:, :config.features.pe_dim] *= torch.as_tensor(
                 sign_rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=config.features.pe_dim))
         feats.append(x)
-    edges = np.concatenate([examples[i].ex.edges + offsets[j] for j, i in enumerate(idx)])
+    edges = np.concatenate([examples[i].ex.edges.astype(np.int64) + offsets[j] for j, i in enumerate(idx)])
     adj = normalized_adjacency(int(offsets[-1]), edges, device, config.encoder.adjacency_norm)
     return model.encode(torch.cat(feats).to(device), adj), offsets
 
@@ -156,7 +183,7 @@ def batch_loss(model, points, offsets, examples, idx, device):
     pos, neg = [], []
     for j, i in enumerate(idx):
         ex = examples[i].ex
-        pairs = ex.candidates + offsets[j]
+        pairs = ex.candidates.astype(np.int64) + offsets[j]
         pos.append(pairs[ex.label == 1])
         neg.append(pairs[ex.label == 0])
     pos, neg = np.concatenate(pos), np.concatenate(neg)
@@ -217,7 +244,7 @@ def model_scores(model, examples: list[Example], config, device, max_nodes: int)
     for idx in batches(examples, np.arange(len(examples)), max_nodes):
         points, offsets = encode_batch(model, examples, idx, config, device)
         for j, i in enumerate(idx):
-            pairs = torch.as_tensor(examples[i].ex.candidates + offsets[j], device=device)
+            pairs = torch.as_tensor(examples[i].ex.candidates.astype(np.int64) + offsets[j], device=device)
             out[i] = model.edge_logits(points, pairs).cpu().numpy().astype(np.float64)
     return out
 
@@ -227,7 +254,19 @@ def recovery(rows: list[dict], level: float | None = None) -> float:
     return sum(r["expected_hits"] for r in sel) / max(sum(r["m"] for r in sel), 1)
 
 
-def train_encoder(train_ex: list[Example], val_ex: list[Example], config, device, log=print) -> tuple[Any, dict]:
+def _save_atomic(obj, path) -> None:
+    from pathlib import Path
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    tmp.replace(path)
+
+
+def train_encoder(train_ex: list[Example], val_ex: list[Example], config, device, log=print,
+                  checkpoint_path=None, resume: bool = False) -> tuple[Any, dict]:
+    """Early stopping on the primary-level validation recovery. With ``checkpoint_path`` the full state (model,
+    optimizer, epoch, best model, history, every random generator) is written atomically after every epoch;
+    ``resume`` continues from it and gives the same result as an uninterrupted run (tested on CPU)."""
     enc, et = config.encoder, config.encoder_training
     torch.manual_seed(enc.seed)
     order_rng = np.random.default_rng([enc.seed, ORDER_STREAM])
@@ -240,7 +279,23 @@ def train_encoder(train_ex: list[Example], val_ex: list[Example], config, device
     optimizer = torch.optim.Adam(model.parameters(), lr=enc.learning_rate, weight_decay=enc.weight_decay)
     history: list[dict] = []
     best, best_epoch, best_state = -np.inf, -1, None
-    for epoch in range(enc.max_epochs):
+    first_epoch = 0
+    if resume:
+        state = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        history, best, best_epoch, best_state = state["history"], state["best"], state["best_epoch"], state["best_state"]
+        order_rng.bit_generator.state = state["order_rng"]
+        if sign_rng is not None:
+            sign_rng.bit_generator.state = state["sign_rng"]
+        torch.set_rng_state(state["torch_rng"])
+        if state.get("cuda_rng") is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(state["cuda_rng"])
+        first_epoch = state["epoch"] + 1
+        log(f"[hepth encoder] resumed after epoch {state['epoch']}")
+    for epoch in range(first_epoch, enc.max_epochs):
+        if epoch - best_epoch > enc.patience and best_epoch >= 0:
+            break
         model.train()
         losses = []
         for idx in batches(train_ex, order_rng.permutation(np.array(usable)), et.batch_max_nodes):
@@ -266,6 +321,14 @@ def train_encoder(train_ex: list[Example], val_ex: list[Example], config, device
             f"auc {history[-1]['val_auc_in_centre_mean']:.4f}")
         if rec > best:
             best, best_epoch, best_state = rec, epoch, copy.deepcopy(model.state_dict())
+        if checkpoint_path is not None:
+            _save_atomic({"epoch": epoch, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                          "history": history, "best": best, "best_epoch": best_epoch, "best_state": best_state,
+                          "order_rng": order_rng.bit_generator.state,
+                          "sign_rng": None if sign_rng is None else sign_rng.bit_generator.state,
+                          "torch_rng": torch.get_rng_state(),
+                          "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None},
+                         checkpoint_path)
         if epoch - best_epoch >= enc.patience:
             break
     model.load_state_dict(best_state)

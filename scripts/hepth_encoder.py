@@ -3,6 +3,7 @@
 Usage (from the repository root):
     python scripts/hepth_encoder.py --config configs/hypstab/hepth.toml [--edges PATH] [--run-dir DIR]
         [--smoke]                       the LAST 3 training windows, 1 validation window, 10 centres per damage, 3 epochs
+        [--resume]                      continue an interrupted run from its checkpoint.pt (same config required)
         [--set section.key=value ...]   override config values (TOML syntax); saved in the run's config.toml
 
 Never reads a test window. Saves in the run directory: config.toml, run_info.json, examples.json (counts, coverage,
@@ -44,6 +45,19 @@ def apply_overrides(raw: dict, items: list[str]) -> dict:
     return raw
 
 
+def _rss_mb() -> float | None:
+    try:
+        import psutil
+        return round(psutil.Process().memory_info().rss / 2**20)
+    except Exception:
+        try:
+            import os
+            with open("/proc/self/statm") as handle:
+                return round(int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20)
+        except Exception:
+            return None
+
+
 def summarise(rows: list[dict]) -> dict:
     out: dict = {}
     keys = sorted({(r["method"], r["attack"], r["level"]) for r in rows})
@@ -71,6 +85,7 @@ def main() -> None:
     parser.add_argument("--edges")
     parser.add_argument("--run-dir")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--set", action="append", default=[])
     args = parser.parse_args()
 
@@ -86,12 +101,23 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     if (run_dir / "encoder.pt").exists():
         raise SystemExit(f"{run_dir} already holds a trained encoder; choose another --run-dir")
-    (run_dir / "config.toml").write_text(H.hepth_config_to_toml(config), encoding="utf-8")
+    toml_text = H.hepth_config_to_toml(config)
+    if args.resume:
+        if not (run_dir / "checkpoint.pt").exists():
+            raise SystemExit(f"--resume: no checkpoint.pt in {run_dir}")
+        if (run_dir / "config.toml").read_text(encoding="utf-8") != toml_text:
+            raise SystemExit("--resume: the config differs from the interrupted run's config.toml")
+    elif (run_dir / "checkpoint.pt").exists():
+        raise SystemExit(f"{run_dir} holds an interrupted run; use --resume or another --run-dir")
+    (run_dir / "config.toml").write_text(toml_text, encoding="utf-8")
     device = resolve_device(config.run.device)
     info = {"git": git_info(), "versions": library_versions(), "device": str(device), "smoke": args.smoke,
             "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None, "argv": sys.argv}
     (run_dir / "run_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
 
+    import hashlib
+    info["data_sha256"] = hashlib.sha256(Path(config.data.edges_path).read_bytes()).hexdigest()
+    (run_dir / "run_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     start = time.time()
     cit = H.load_hepth(config.data)
     split = H.chronological_split(cit.month, config.split)
@@ -99,14 +125,19 @@ def main() -> None:
     train_ex, train_stats = HE.build_examples(cit, split, config, "train", **limits)
     limits_val = dict(limit_windows=1, centre_cap=10) if args.smoke else {}
     val_ex, val_stats = HE.build_examples(cit, split, config, "validation", **limits_val)
-    stats = {"citations": cit.stats, "split": vars(split), "train": train_stats, "validation": val_stats,
-             "seconds_to_build": time.time() - start}
+    stats = {"data": {"path": config.data.edges_path, "sha256": info["data_sha256"],
+                      "source": "SNAP cit-HepTh (https://snap.stanford.edu/data/cit-HepTh.html)"},
+             "citations": cit.stats, "split": vars(split), "train_first_year": config.encoder_training.train_first_year,
+             "train": train_stats, "validation": val_stats, "seconds_to_build": time.time() - start,
+             "process_rss_mb_after_build": _rss_mb()}
     (run_dir / "examples.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
     print(f"examples: train {train_stats['examples']} (without covered positive "
           f"{train_stats['no_covered_positive']}), validation {val_stats['examples']}; all leakage checks passed; "
-          f"{stats['seconds_to_build']:.0f} s", flush=True)
+          f"{stats['seconds_to_build']:.0f} s; arrays {(train_stats['array_bytes'] + val_stats['array_bytes']) / 2**20:.0f} MB; "
+          f"process RSS {stats['process_rss_mb_after_build']} MB", flush=True)
 
-    model, history = HE.train_encoder(train_ex, val_ex, config, device, log=lambda m: print(m, flush=True))
+    model, history = HE.train_encoder(train_ex, val_ex, config, device, log=lambda m: print(m, flush=True),
+                                      checkpoint_path=run_dir / "checkpoint.pt", resume=args.resume)
     torch.save(model.state_dict(), run_dir / "encoder.pt")
     pd.DataFrame(history.pop("history")).to_csv(run_dir / "history.csv", index=False)
 

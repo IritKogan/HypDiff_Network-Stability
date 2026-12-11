@@ -167,7 +167,8 @@ def community_count(node_count: int, rule: str, section: CommunitiesSection) -> 
 
 @dataclass(frozen=True)
 class EncoderTrainingSection:
-    train_series: int
+    train_first_year: int                   # training windows starting before this year are left out (reported)
+    train_series_per_combination: int       # damages per training window = attacks x levels x this (balanced)
     max_centres_per_damage: int
     val_series: int
     val_max_centres_per_damage: int
@@ -178,11 +179,13 @@ class EncoderTrainingSection:
     tie_seed: int
 
     def validate(self) -> None:
-        if min(self.train_series, self.max_centres_per_damage, self.val_series, self.val_max_centres_per_damage,
-               self.batch_max_nodes) < 1 or self.example_seed < 0 or self.tie_seed < 0:
+        if min(self.train_series_per_combination, self.max_centres_per_damage, self.val_series,
+               self.val_max_centres_per_damage, self.batch_max_nodes) < 1 or self.example_seed < 0 or self.tie_seed < 0:
             raise ConfigError("encoder_training: counts >= 1, seeds >= 0")
         if self.primary_level not in self.report_levels:
             raise ConfigError("encoder_training.primary_level must be one of report_levels")
+        if not 1990 <= self.train_first_year <= 2003:
+            raise ConfigError("encoder_training.train_first_year must be a year of the data (1990 .. 2003)")
 
 
 @dataclass(frozen=True)

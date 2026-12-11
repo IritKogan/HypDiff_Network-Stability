@@ -33,8 +33,9 @@ def small_config(**encoder):
     import tomllib
     raw = tomllib.loads(CONFIG.read_text(encoding="utf-8"))
     raw["encoder"].update({"max_epochs": 2, "patience": 2, "dim": 16, **encoder})
-    raw["encoder_training"].update({"train_series": 2, "max_centres_per_damage": 6, "val_series": 1,
-                                    "val_max_centres_per_damage": 6, "batch_max_nodes": 400})
+    raw["encoder_training"].update({"train_series_per_combination": 1, "max_centres_per_damage": 6, "val_series": 1,
+                                    "val_max_centres_per_damage": 6, "batch_max_nodes": 400,
+                                    "train_first_year": 1995})
     raw["split"].update({"train_share": 0.6, "validation_share": 0.2})
     raw["features"]["pe_dim"] = 2
     raw["run"]["device"] = "cpu"
@@ -127,3 +128,40 @@ def test_training_runs_and_restores_the_best_epoch(setup):
     primary = [e for e in val if e.level == config.encoder_training.primary_level]
     rows = HE.evaluate(primary, HE.model_scores(model, primary, config, "cpu", 400), 1, "encoder")
     assert HE.recovery(rows) == pytest.approx(best)                    # the restored model is the best one
+
+
+def test_balanced_damage_plan_and_counts(setup):
+    cit, config, split, train, val, tstats, vstats = setup
+    windows = len(tstats["windows_used"])
+    expect = windows * config.encoder_training.train_series_per_combination
+    assert tstats["damages_per_attack_level"] == {f"{a}|{l}": expect for a in config.damage.attacks
+                                                  for l in config.damage.levels}
+    for d in tstats["per_damage"]:
+        assert d["sampled_centres"] == min(d["eligible_centres"], config.encoder_training.max_centres_per_damage)
+
+
+def test_train_first_year_leaves_windows_out(setup):
+    cit, config, split, *_ = setup
+    import dataclasses
+    late = dataclasses.replace(config, encoder_training=dataclasses.replace(config.encoder_training,
+                                                                            train_first_year=1996))
+    ex, stats = HE.build_examples(cit, split, late, "train")
+    assert stats["windows_left_out"] and all(w["start"] < "1996" for w in stats["windows_left_out"])
+    assert all(w["start"] >= "1996" for w in stats["windows_used"])
+    assert {e.window for e in ex} <= {w["window"] for w in stats["windows_used"]}
+
+
+def test_resume_gives_the_same_run(setup, tmp_path):
+    cit, config, split, train, val, *_ = setup
+    import dataclasses
+    four = dataclasses.replace(config, encoder=dataclasses.replace(config.encoder, max_epochs=4, patience=10))
+    two = dataclasses.replace(config, encoder=dataclasses.replace(config.encoder, max_epochs=2, patience=10))
+    straight, h_straight = HE.train_encoder(train, val, four, "cpu", log=lambda m: None)
+    ckpt = tmp_path / "checkpoint.pt"
+    HE.train_encoder(train, val, two, "cpu", log=lambda m: None, checkpoint_path=ckpt)       # "interrupted"
+    resumed, h_resumed = HE.train_encoder(train, val, four, "cpu", log=lambda m: None, checkpoint_path=ckpt,
+                                          resume=True)
+    assert [h["train_loss"] for h in h_straight["history"]] == [h["train_loss"] for h in h_resumed["history"]]
+    assert h_straight["best_epoch"] == h_resumed["best_epoch"]
+    for a, b in zip(straight.state_dict().values(), resumed.state_dict().values()):
+        assert torch.equal(a, b)
