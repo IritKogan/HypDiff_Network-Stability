@@ -29,7 +29,7 @@ import numpy as np
 import torch
 
 from hypstab.collection.config import CollectionSection, GraphSplitSection
-from hypstab.data.features import identity_degree_features
+from hypstab.data.features import identity_degree_features, train_adjacency
 from hypstab.data.split import canonical_edges
 from hypstab.data.synthetic import _canonical, _seeded
 
@@ -122,6 +122,67 @@ def padded_laplacian_eigenvectors(visible_edges: np.ndarray, node_count: int, k:
     return out
 
 
+class EigensolverError(RuntimeError):
+    """The sparse eigensolver did not converge or returned eigenpairs that fail the residual check. Raised, never
+    skipped: a graph whose features cannot be computed must stop the run (students / second chat 2026-12-11)."""
+
+
+def sparse_laplacian_eigenvectors(visible_edges: np.ndarray, node_count: int, k: int, tol: float,
+                                  dense_max_nodes: int, residual_max: float, block_guard: int = 4,
+                                  max_iter: int = 5000, seed: int = 0) -> np.ndarray:
+    """(n, k) eigenvectors 2 .. k+1 of the normalised Laplacian, as ``padded_laplacian_eigenvectors``, computed
+    with a SPARSE BLOCK eigensolver for large graphs (HepTh pilot 2026-12-11: the dense n x n path took 56 s / 3 GB
+    for a 7,509-node neighbourhood on the cloud CPU).
+
+    - n <= dense_max_nodes (or too few nodes for the block): the dense path, bit for bit
+      ``padded_laplacian_eigenvectors`` (small graphs keep exactly the old features).
+    - otherwise: scipy LOBPCG on N = D^-1/2 A D^-1/2 (eigenvalues of L = 1 - eigenvalues of N; isolated nodes have a
+      zero row, i.e. L-eigenvalue 1), block of k + 1 + block_guard vectors from a fixed seed. A BLOCK method, not
+      Lanczos (eigsh): with one start vector Lanczos returned ONE vector per repeated eigenvalue and skipped the
+      rest (caught by the tied-eigenvalue test on a cycle). Every returned pair must satisfy
+      ||L u - lambda u|| <= residual_max, else EigensolverError (also when LOBPCG did not converge).
+    - eigenvector SIGNS are made canonical (largest-magnitude entry positive); the dense path keeps its own signs.
+      With tied eigenvalues at the cut (or a disconnected graph) any orthonormal basis of the eigenspace is valid and
+      the two paths may return different bases; the encoder is trained with sign augmentation (features.pe_augment)
+      and a HepTh encoder is trained on these features anyway.
+    """
+    import warnings
+
+    from scipy.sparse import coo_matrix, diags
+    from scipy.sparse.linalg import lobpcg
+
+    if k < 1:
+        raise ValueError(f"pe_dim must be >= 1, got {k}")
+    block = k + 1 + block_guard
+    if node_count <= dense_max_nodes or 5 * block >= node_count:
+        return padded_laplacian_eigenvectors(visible_edges, node_count, k)
+    edges = np.asarray(visible_edges, dtype=np.int64).reshape(-1, 2)
+    a = coo_matrix((np.ones(2 * len(edges)), (np.r_[edges[:, 0], edges[:, 1]], np.r_[edges[:, 1], edges[:, 0]])),
+                   shape=(node_count, node_count)).tocsr()
+    a.data[:] = 1.0                                   # duplicate edges count once, as the dense path
+    degree = np.asarray(a.sum(axis=1)).ravel()
+    scale = np.where(degree > 0, 1.0 / np.sqrt(np.maximum(degree, 1e-12)), 0.0)
+    norm = (diags(scale) @ a @ diags(scale)).tocsr()
+    start = np.random.default_rng(seed).standard_normal((node_count, block))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")               # non-convergence is judged by the residual check below
+        try:
+            values, vectors = lobpcg(norm, start, largest=True, tol=tol, maxiter=max_iter)
+        except Exception as error:                    # scipy raises e.g. LinAlgError on a breakdown
+            raise EigensolverError(f"lobpcg failed (n={node_count}, k={k}): {error}") from error
+    order = np.argsort(-values, kind="stable")[:k + 1]
+    lam = 1.0 - values[order]
+    vectors = vectors[:, order]
+    residual = np.linalg.norm((vectors - norm @ vectors) - vectors * lam[None, :], axis=0)
+    if not np.all(residual <= residual_max):
+        raise EigensolverError(f"eigenpair residual {residual.max():.2e} > {residual_max} (n={node_count}); "
+                               "the solver did not converge")
+    out = vectors[:, 1:k + 1]
+    peak = np.argmax(np.abs(out), axis=0)
+    signs = np.sign(out[peak, np.arange(k)])
+    return out * np.where(signs == 0, 1.0, signs)[None, :]
+
+
 def tag_one_hot(node_tags: np.ndarray, tag_count: int) -> np.ndarray:
     """(n, tag_count) one-hot of integer node tags in 0 .. tag_count - 1 (PROTEINS: 3 secondary-structure tags)."""
     tags = np.asarray(node_tags, dtype=np.int64)
@@ -156,7 +217,9 @@ def centre_distance_one_hot(visible_edges: np.ndarray, node_count: int, centre: 
 
 def node_features(visible_edges: np.ndarray, node_count: int, mode: str, pe_dim: int = 0,
                   node_tags: np.ndarray | None = None, tag_count: int = 0,
-                  centre: int | None = None) -> torch.Tensor:
+                  centre: int | None = None, eig_tol: float | None = None, dense_max_nodes: int | None = None,
+                  residual_max: float | None = None, block_guard: int | None = None, eig_max_iter: int | None = None,
+                  eig_seed: int | None = None) -> torch.Tensor:
     """Node features from the edges the model sees (complete train graph or damaged graph).
 
     "laplacian_degree_centre" (Cora ego collection) = [U_k, (degree + 1) / n, one-hot distance from the centre in
@@ -169,10 +232,25 @@ def node_features(visible_edges: np.ndarray, node_count: int, mode: str, pe_dim:
         values = np.eye(node_count)
     elif mode == "identity_degree":
         values = identity_degree_features(visible_edges, node_count)
-    elif mode in ("laplacian_degree", "laplacian_degree_tags", "laplacian_degree_centre"):
-        degree_column = identity_degree_features(visible_edges, node_count)[:, -1:]
-        parts = [padded_laplacian_eigenvectors(visible_edges, node_count, pe_dim), degree_column]
-        if mode == "laplacian_degree_centre":
+    elif mode in ("laplacian_degree", "laplacian_degree_tags", "laplacian_degree_centre",
+                  "laplacian_degree_centre_sparse"):
+        if mode == "laplacian_degree_centre_sparse":
+            # the same column as identity_degree_features(...)[:, -1:] without building the n x n identity block
+            # (959 MB for a 7,928-node neighbourhood in the HepTh benchmark)
+            degree = np.asarray(train_adjacency(visible_edges, node_count).sum(axis=1)).reshape(-1)
+            degree_column = ((degree + 1.0) / node_count).reshape(-1, 1)
+        else:
+            degree_column = identity_degree_features(visible_edges, node_count)[:, -1:]
+        if mode == "laplacian_degree_centre_sparse":
+            if None in (eig_tol, dense_max_nodes, residual_max, block_guard, eig_max_iter, eig_seed):
+                raise ValueError("laplacian_degree_centre_sparse needs eig_tol, dense_max_nodes, residual_max, "
+                                 "block_guard, eig_max_iter and eig_seed (no hidden defaults)")
+            vectors = sparse_laplacian_eigenvectors(visible_edges, node_count, pe_dim, eig_tol, dense_max_nodes,
+                                                    residual_max, block_guard, eig_max_iter, eig_seed)
+        else:
+            vectors = padded_laplacian_eigenvectors(visible_edges, node_count, pe_dim)
+        parts = [vectors, degree_column]
+        if mode in ("laplacian_degree_centre", "laplacian_degree_centre_sparse"):
             if centre is None:
                 raise ValueError("laplacian_degree_centre needs the ego centre's local index")
             parts.append(centre_distance_one_hot(visible_edges, node_count, centre))

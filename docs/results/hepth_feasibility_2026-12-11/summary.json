@@ -1,0 +1,100 @@
+{
+  "citations": {
+    "rows": 352807,
+    "self_loops_dropped": 39,
+    "duplicate_rows_merged": 0,
+    "directed_citations": 352768,
+    "undirected_pairs": 352285,
+    "pairs_citing_both_ways": 483
+  },
+  "split": {
+    "train_end": 24007,
+    "validation_end": 24024,
+    "first_month": 23904,
+    "last_month": 24039
+  },
+  "windows": [
+    {
+      "window": 0,
+      "start": 24008,
+      "end": 24010,
+      "target_edges": 14020,
+      "background_edges": 198849,
+      "uncertain_pairs": 35,
+      "mutual_both_targets": 14,
+      "target_with_uncertain_direction": 9,
+      "citations_to_later_than_window": 31
+    },
+    {
+      "window": 1,
+      "start": 24011,
+      "end": 24013,
+      "target_edges": 12177,
+      "background_edges": 212904,
+      "uncertain_pairs": 32,
+      "mutual_both_targets": 13,
+      "target_with_uncertain_direction": 7,
+      "citations_to_later_than_window": 22
+    },
+    {
+      "window": 2,
+      "start": 24014,
+      "end": 24016,
+      "target_edges": 14334,
+      "background_edges": 225113,
+      "uncertain_pairs": 6,
+      "mutual_both_targets": 23,
+      "target_with_uncertain_direction": 6,
+      "citations_to_later_than_window": 27
+    },
+    {
+      "window": 3,
+      "start": 24017,
+      "end": 24019,
+      "target_edges": 13800,
+      "background_edges": 239453,
+      "uncertain_pairs": 8,
+      "mutual_both_targets": 19,
+      "target_with_uncertain_direction": 22,
+      "citations_to_later_than_window": 39
+    },
+    {
+      "window": 4,
+      "start": 24020,
+      "end": 24022,
+      "target_edges": 13461,
+      "background_edges": 253261,
+      "uncertain_pairs": 9,
+      "mutual_both_targets": 12,
+      "target_with_uncertain_direction": 11,
+      "citations_to_later_than_window": 52
+    },
+    {
+      "window": 5,
+      "start": 24023,
+      "end": 24024,
+      "target_edges": 9249,
+      "background_edges": 266731,
+      "uncertain_pairs": 15,
+      "mutual_both_targets": 12,
+      "target_with_uncertain_direction": 14,
+      "citations_to_later_than_window": 11
+    }
+  ],
+  "examples": 3889,
+  "nodes_quantiles": {
+    "0.5": 536.0,
+    "0.9": 2099.2000000000003,
+    "0.99": 3316.519999999995,
+    "1.0": 7928.0
+  },
+  "coverage": 0.9266150318030375,
+  "fewer_candidates_than_m": 97,
+  "picked": {
+    "near_100": 100,
+    "near_500": 500,
+    "near_1000": 1000,
+    "near_2600": 2599,
+    "largest": 7928
+  }
+}

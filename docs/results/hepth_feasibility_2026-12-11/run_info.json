@@ -1,0 +1,28 @@
+{
+  "git": {
+    "commit": "e526a110e5893e80049cb68a1bb6ef3a926c888b",
+    "dirty": true
+  },
+  "versions": {
+    "python": "3.13.18",
+    "torch": "2.12.0+cu130",
+    "torch_cuda": "13.0",
+    "numpy": "2.4.4",
+    "scipy": "1.17.1",
+    "networkx": "3.6.1",
+    "torch_geometric": "2.8.0.post1",
+    "pandas": "3.0.2",
+    "matplotlib": "3.10.3"
+  },
+  "device": "cpu",
+  "gpu": null,
+  "argv": [
+    "scripts/hepth_pipeline_benchmark.py",
+    "--config",
+    "configs/hypstab/hepth.toml",
+    "--edges",
+    "/tmp/cit-HepTh.txt.gz",
+    "--run-dir",
+    "/tmp/hepth_bench"
+  ]
+}

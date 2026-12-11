@@ -1,0 +1,83 @@
+[run]
+name = "hepth_pilot"
+output_root = "artifacts/hypstab_runs"
+device = "auto"
+seed = 20261211
+
+[data]
+edges_path = "/tmp/cit-HepTh.txt.gz"
+expected_papers = 27770
+expected_rows = 352807
+
+[split]
+train_share = 0.7
+validation_share = 0.15
+
+[window]
+months = 3
+
+[damage]
+levels = [0.1, 0.2, 0.3]
+attacks = ["random", "medium_degree"]
+band_low = 0.25
+band_high = 0.75
+series = 100
+seed = 20261213
+
+[neighbourhood]
+radius = 2
+
+[features]
+mode = "laplacian_degree_centre_sparse"
+pe_dim = 4
+pe_augment = "sign"
+tag_count = 0
+
+[eigensolver]
+tol = 1e-10
+dense_max_nodes = 200
+residual_max = 1e-06
+block_guard = 4
+max_iter = 5000
+seed = 20261214
+
+[geometry]
+manifold = "poincare"
+curvature = 1.0
+
+[encoder]
+seed = 20261212
+dim = 256
+num_layers = 2
+activation = "relu"
+final_activation = "relu"
+dropout = 0.2
+bias = false
+max_epochs = 2000
+patience = 200
+learning_rate = 0.001
+weight_decay = 1e-05
+negatives_per_positive = 1
+edge_drop_mode = "none"
+edge_drop_fraction = 0.0
+edge_drop_loss = "dropped"
+adjacency_norm = "row"
+grad_clip_norm = 10.0
+
+[decoder]
+fermi_dirac_r = 2.0
+fermi_dirac_t = 1.0
+
+[benchmark]
+group = "validation"
+attack = "random"
+level = 0.3
+series_index = 0
+target_sizes = [100, 500, 1000, 2600]
+include_largest = true
+compare_old_max_nodes = 3000
+batch_sizes = [1, 8]
+communities_per_size = 20
+kmeans_max_iter = 100
+kmeans_memory_limit_gb = 2.0
+encoder_init_seed = 0

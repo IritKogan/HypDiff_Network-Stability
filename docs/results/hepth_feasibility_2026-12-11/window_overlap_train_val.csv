@@ -1,0 +1,5 @@
+window,L,val_nodes,shared_nodes,shared_edges,shared_pairs,val_pairs_total,shared_pairs_that_are_val_edges
+closed,3,4406,0,0,0,1650001,0
+closed,12,4406,0,0,0,5673655,0
+open,3,14177,9771,0,22900123,102390945,0
+open,12,14177,9771,0,35329163,107029665,0
