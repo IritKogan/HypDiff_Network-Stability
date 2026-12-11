@@ -22,9 +22,11 @@ Protocol pieces implemented here (decided with the students and a second chat, 2
   band_high, ties broken by a recorded random key).
 - neighbourhood of a centre = every node within neighbourhood.radius hops in the VISIBLE (damaged) graph. Built after
   the damage from visible edges only, so a paper cited only through a hidden edge cannot enter it through that edge.
-- candidates of a centre = pairs (centre, v), v in its neighbourhood, not visibly linked to it, not uncertain.
-  Only the centre's OWN removed citations are evaluated there; m = their number (known to the experiment);
-  pairs added = min(m, candidates); removed citations outside the candidates count as not recovered.
+- candidates of a centre = pairs (centre, v), v in its neighbourhood, not visibly linked to it (visible graph only).
+  Labels: the centre's OWN removed citations = positives; other true links (a removed citation owned by another
+  window paper, an uncertain pair) = NEUTRAL (neither negative nor hit); the rest = negatives. m = the number of the
+  centre's removed citations (known to the experiment); pairs added = min(m, candidates); removed citations outside
+  the candidates count as not recovered.
 """
 
 from __future__ import annotations
@@ -77,6 +79,7 @@ class WindowSection:
 
 
 ATTACKS = ("random", "medium_degree")
+BAND_STREAM = 99                 # damage stream id of the per-window band tie-break (not an attack index)
 
 
 @dataclass(frozen=True)
@@ -304,6 +307,15 @@ def load_hepth(section: HepthDataSection) -> Citations:
     return build_citations(read_snap_edges(section.edges_path), section.expected_papers, section.expected_rows)
 
 
+def in_sorted(values: np.ndarray, sorted_keys: np.ndarray) -> np.ndarray:
+    """Membership of ``values`` in an ascending array (binary search; np.isin re-sorts the large array each call)."""
+    values = np.asarray(values)
+    if len(sorted_keys) == 0:
+        return np.zeros(values.shape, dtype=bool)
+    pos = np.minimum(np.searchsorted(sorted_keys, values), len(sorted_keys) - 1)
+    return sorted_keys[pos] == values
+
+
 def undirected_keys(a: np.ndarray, b: np.ndarray, node_count: int) -> np.ndarray:
     a, b = np.asarray(a, dtype=np.int64), np.asarray(b, dtype=np.int64)
     return np.minimum(a, b) * node_count + np.maximum(a, b)
@@ -401,13 +413,17 @@ def damage_order(window: WindowGraph, attack: str, damage: HepthDamageSection, w
                  series: int) -> tuple[np.ndarray, dict]:
     """Removal order (indices into target_keys) of one series; level L removes the first floor(L * targets).
 
-    medium_degree: only targets whose degree-product rank (ties broken by a random key from the same stream, kept
-    in the returned record) lies in [band_low, band_high) of all targets. The band must hold the largest level."""
+    medium_degree: only targets whose degree-product rank (ties broken by a random key drawn ONCE per window from
+    SeedSequence([seed, window, BAND_STREAM]), returned in the record) lies in [band_low, band_high) of all targets;
+    the band is therefore the same in every series. The band must hold the largest level."""
     if attack not in ATTACKS:
         raise ValueError(attack)
     total = len(window.target_keys)
+    # the band (and its tie-break) is fixed ONCE per window: its own stream, independent of the series
+    # (second chat 2026-12-11: the first version drew the tie key from the series stream, so a tied edge at the band
+    # edge could be in the band in one series and out of it in another)
+    tie_key = np.random.default_rng([damage.seed, window_index, BAND_STREAM]).random(total)
     rng = np.random.default_rng([damage.seed, window_index, ATTACKS.index(attack), series])
-    tie_key = rng.random(total)
     if attack == "random":
         pool = np.arange(total)
     else:
@@ -484,45 +500,54 @@ class CentreExample:
     nodes: np.ndarray            # global node indices of the neighbourhood (sorted)
     edges: np.ndarray            # local visible edges
     centre_local: int
-    candidates: np.ndarray       # local pairs
-    removed_local: np.ndarray    # local pairs of the centre's removed citations INSIDE the neighbourhood
+    candidates: np.ndarray       # local pairs, built from the VISIBLE graph only
+    label: np.ndarray            # per candidate: 1 = the centre's own removed citation, 0 = negative, -1 = NEUTRAL
     m: int                       # all removed citations owned by the centre (inside or not)
     k: int                       # pairs to add = min(m, candidates)
 
+    @property
+    def removed_local(self) -> np.ndarray:
+        return self.candidates[self.label == 1]
+
 
 def centre_example(window: WindowGraph, removed: np.ndarray, adjacency, centre: int, radius: int) -> CentreExample:
+    """Neighbourhood + candidates from the visible graph only; LABELS from the truth (evaluation / training only):
+    1 = the centre's own removed citation; -1 = NEUTRAL = a true link that is not the centre's target (a removed
+    citation owned by ANOTHER window paper, or an uncertain pair): never a negative, never a hit, and never removed
+    from the candidates (removing it would shape the candidates with hidden information); 0 = negative."""
     n = window.node_count
     nodes = neighbourhood(adjacency, centre, radius)
     edges = local_edges(adjacency, nodes)
     c = int(np.searchsorted(nodes, centre))
-    uncertain = np.isin(undirected_keys(np.full(len(nodes), centre), nodes, n), window.uncertain_keys)
-    candidates = centre_candidates(edges, len(nodes), c, uncertain)
+    candidates = centre_candidates(edges, len(nodes), c)
+    keys = undirected_keys(nodes[candidates[:, 0]], nodes[candidates[:, 1]], n)
     own = window.target_keys[removed & (window.target_owner == centre)]
-    other = np.where(own // n == centre, own % n, own // n)
-    inside = np.isin(other, nodes)
-    removed_local = np.stack([np.full(inside.sum(), c), np.searchsorted(nodes, other[inside])], axis=1)
-    removed_local = np.sort(removed_local, axis=1)
-    return CentreExample(int(centre), nodes, edges, c, candidates, removed_local.astype(np.int64), int(len(own)),
+    other_hidden = window.target_keys[removed & (window.target_owner != centre)]
+    label = np.zeros(len(candidates), dtype=np.int8)
+    label[in_sorted(keys, other_hidden) | in_sorted(keys, window.uncertain_keys)] = -1
+    label[in_sorted(keys, own)] = 1
+    return CentreExample(int(centre), nodes, edges, c, candidates, label, int(len(own)),
                          int(min(len(own), len(candidates))))
 
 
 def check_example(window: WindowGraph, removed: np.ndarray, example: CentreExample) -> None:
-    """Leakage checks of one example (raise AssertionError): no removed target among its visible edges; every visible
-    edge is a background edge or a non-removed target; candidates never contain a visible edge or an uncertain pair;
-    the centre's removed citations inside the neighbourhood are exactly the candidates that are removed edges."""
+    """Leakage / label checks of one example (raise AssertionError): no removed target among its visible edges; every
+    visible edge is a background edge or a non-removed target; no candidate is a visible edge; positives are exactly
+    the centre's removed citations inside the neighbourhood; no true link is labelled negative."""
     n = window.node_count
     g = example.nodes
     vis = undirected_keys(g[example.edges[:, 0]], g[example.edges[:, 1]], n)
     hidden = window.target_keys[removed]
-    allowed = np.concatenate([window.target_keys[~removed], window.background_keys])
-    assert not np.isin(vis, hidden).any(), "a removed edge is visible"
-    assert np.isin(vis, allowed).all(), "a visible edge is neither background nor a kept target"
+    assert not in_sorted(vis, hidden).any(), "a removed edge is visible"
+    assert (in_sorted(vis, window.target_keys) | in_sorted(vis, window.background_keys)).all(), \
+        "a visible edge is neither background nor a kept target"
     cand = undirected_keys(g[example.candidates[:, 0]], g[example.candidates[:, 1]], n)
     assert not np.isin(cand, vis).any(), "a candidate is a visible edge"
-    assert not np.isin(cand, window.uncertain_keys).any(), "a candidate is an uncertain pair"
     own = window.target_keys[removed & (window.target_owner == example.centre)]
-    rem = undirected_keys(g[example.removed_local[:, 0]], g[example.removed_local[:, 1]], n)
-    assert set(np.intersect1d(cand, own).tolist()) == set(rem.tolist()), "removed-inside != removed candidates"
+    assert set(cand[example.label == 1].tolist()) == set(np.intersect1d(cand, own).tolist()), "wrong positives"
+    negatives = cand[example.label == 0]
+    assert not (in_sorted(negatives, hidden) | in_sorted(negatives, window.uncertain_keys)).any(), \
+        "a true link is labelled negative"
 
 
 def expected_hits(scores: np.ndarray, positive: np.ndarray, k: int) -> float:

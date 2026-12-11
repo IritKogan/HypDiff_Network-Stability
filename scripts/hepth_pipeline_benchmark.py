@@ -205,6 +205,7 @@ def main() -> None:
             examples.append((wi, ex))
             sizes.append({"window": wi, "centre": int(centre), "nodes": len(ex.nodes), "edges": len(ex.edges),
                           "candidates": len(ex.candidates), "m": ex.m, "covered": len(ex.removed_local),
+                          "neutral": int((ex.label == -1).sum()),
                           "k": ex.k})
     import pandas as pd
     sizes_df = pd.DataFrame(sizes)
@@ -321,6 +322,8 @@ def main() -> None:
                "nodes_quantiles": sizes_df.nodes.quantile([.5, .9, .99, 1]).to_dict(),
                "coverage": float(sizes_df.covered.sum() / max(sizes_df.m.sum(), 1)),
                "fewer_candidates_than_m": int((sizes_df.candidates < sizes_df.m).sum()),
+               "neutral_candidates": int(sizes_df.neutral.sum()),
+               "examples_with_a_neutral_candidate": int((sizes_df.neutral > 0).sum()),
                "picked": {k: int(sizes_df.nodes.values[i]) for k, i in picks.items()}}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     print(f"done -> {run_dir}", flush=True)

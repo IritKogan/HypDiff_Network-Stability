@@ -393,3 +393,47 @@ def test_community_count_rules():
     assert [H.community_count(n, "per_size_capped", section) for n in (1, 29, 30, 50, 410, 7928)] == [1, 1, 2, 3, 20, 20]
     with pytest.raises(ValueError):
         H.community_count(0, "fixed", section)
+
+
+def test_medium_band_is_the_same_in_every_series():
+    """Many tied degree products at the band edges: the band must not depend on the series (second chat)."""
+    rows = [(9504000 + i + 1, 9501000 + (i % 4) + 1) for i in range(40)]       # 40 targets, only 4 distinct products
+    rows += [(9504000 + i + 1, 9501000 + ((i + 1) % 4) + 1) for i in range(40)]
+    cit = H.build_citations(np.array(rows))
+    w = H.build_window(cit, 1995 * 12 + 3, 1995 * 12 + 3)
+    d = damage_section(series=5)
+    bands = []
+    for series in range(5):
+        order, rec = H.damage_order(w, "medium_degree", d, 0, series)
+        bands.append(set(np.flatnonzero(np.isin(np.arange(len(w.target_keys)), order)).tolist()))
+        assert np.array_equal(rec["tie_key"], H.damage_order(w, "medium_degree", d, 0, 0)[1]["tie_key"])
+    assert all(b == bands[0] for b in bands)
+    orders = [tuple(H.damage_order(w, "medium_degree", d, 0, s)[0][:5]) for s in range(5)]
+    assert len(set(orders)) > 1                                         # the draw itself still changes per series
+
+
+def test_other_owners_hidden_citation_and_uncertain_pairs_are_neutral_candidates():
+    """A hidden citation between two window papers belongs to its citing paper; for the OTHER paper it stays a
+    candidate (built from the visible graph) but is NEUTRAL, never a negative. Same for an uncertain pair."""
+    rows = [(9504001, 9501001), (9504002, 9501001), (9504001, 9504002),          # A cites B (B = 9504002)
+            (9504002, 9501002), (9501001, 9501002), (9504001, 9501003), (9501003, 9501002),
+            (9501003, 9504002)]                                                    # old paper cites B: uncertain
+    cit = H.build_citations(np.array(rows))
+    w = H.build_window(cit, 1995 * 12 + 3, 1995 * 12 + 3)
+    n = len(cit.papers)
+    a, b = idx(cit, 9504001), idx(cit, 9504002)
+    ab = H.undirected_keys(np.array([a]), np.array([b]), n)
+    removed = np.isin(w.target_keys, ab)
+    assert w.target_owner[removed].tolist() == [a]
+    adj = H.visible_adjacency(w, removed)
+    ex_b = H.centre_example(w, removed, adj, b, 2)
+    H.check_example(w, removed, ex_b)
+    keys = H.undirected_keys(ex_b.nodes[ex_b.candidates[:, 0]], ex_b.nodes[ex_b.candidates[:, 1]], n)
+    lab = dict(zip(keys.tolist(), ex_b.label.tolist()))
+    assert lab[int(ab[0])] == -1                                        # candidate of B, neutral
+    unc = H.undirected_keys(np.array([b]), np.array([idx(cit, 9501003)]), n)
+    assert lab[int(unc[0])] == -1 and int(unc[0]) in w.uncertain_keys
+    assert ex_b.m == 0 and (ex_b.label == 1).sum() == 0
+    ex_a = H.centre_example(w, removed, adj, a, 2)
+    H.check_example(w, removed, ex_a)
+    assert ex_a.m == 1 and (ex_a.label == 1).sum() == 1
