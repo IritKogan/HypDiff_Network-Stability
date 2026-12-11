@@ -50,6 +50,9 @@ residual_max = 1e-6                      # every eigenpair must satisfy ||L u - 
 block_guard = 4                          # LOBPCG block = pe_dim + 1 + this (repeated eigenvalues) [NO SOURCE]
 max_iter = 5000                          # [NO SOURCE]
 seed = 20261214                          # fixed start block
+dense_fallback_max_nodes = 10000         # LOBPCG short of residual_max -> exact dense path up to this size, counted
+                                         # (first full run stopped at n = 947, residual 1.21e-06); larger -> error.
+                                         # Dense cost measured: 2 s / 260 MB at 2,600 nodes, ~56 s / 3 GB at 7,500
 
 [communities]
 # K-means communities (centres of HypDiff's angular noise), computed from the DAMAGED graph's encoding only.

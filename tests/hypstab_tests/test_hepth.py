@@ -18,7 +18,8 @@ from hypstab.training.autoencoder import build_autoencoder
 
 REPO = Path(__file__).resolve().parents[2]
 CONFIG = REPO / "configs" / "hypstab" / "hepth.toml"
-EIG = dict(eig_tol=1e-10, dense_max_nodes=200, residual_max=1e-6, block_guard=4, eig_max_iter=5000, eig_seed=0)
+EIG = dict(eig_tol=1e-10, dense_max_nodes=200, residual_max=1e-6, block_guard=4, eig_max_iter=5000, eig_seed=0,
+           dense_fallback_max_nodes=0)
 
 
 # --------------------------------------------------------------------------- config
@@ -437,3 +438,14 @@ def test_other_owners_hidden_citation_and_uncertain_pairs_are_neutral_candidates
     ex_a = H.centre_example(w, removed, adj, a, 2)
     H.check_example(w, removed, ex_a)
     assert ex_a.m == 1 and (ex_a.label == 1).sum() == 1
+
+
+def test_dense_fallback_when_the_residual_is_too_large():
+    from hypstab.collection import data as D
+    e = ring_with_chords(300)
+    before = dict(D.EIGENSOLVER_COUNTS)
+    out = sparse_laplacian_eigenvectors(e, 300, 4, 1e-10, 0, 1e-30, 4, 5000, 0, dense_fallback_max_nodes=300)
+    assert np.array_equal(out, padded_laplacian_eigenvectors(e, 300, 4))           # the exact dense features
+    assert D.EIGENSOLVER_COUNTS["dense_fallback"] == before["dense_fallback"] + 1  # counted, not silent
+    with pytest.raises(EigensolverError):                                            # above the bound: stop
+        sparse_laplacian_eigenvectors(e, 300, 4, 1e-10, 0, 1e-30, 4, 5000, 0, dense_fallback_max_nodes=299)

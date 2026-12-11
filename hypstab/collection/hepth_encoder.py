@@ -33,7 +33,7 @@ import numpy as np
 import torch
 
 from hypstab.collection import hepth as H
-from hypstab.collection.data import node_features
+from hypstab.collection.data import EIGENSOLVER_COUNTS, node_features
 from hypstab.config import ConfigError
 from hypstab.collection.hepth import EncoderTrainingSection  # noqa: F401  (re-export)
 from hypstab.models.hgcn import normalized_adjacency
@@ -139,6 +139,7 @@ def build_examples(cit: H.Citations, split: H.TimeSplit, config, group: str, lim
     nodes = np.array(nodes_all or [0])
     stats["nodes_quantiles"] = {q: float(np.quantile(nodes, q)) for q in (0.5, 0.9, 1.0)}
     stats["coverage"] = stats["covered"] / max(stats["removed"], 1)
+    stats["eigensolver_counts_so_far"] = dict(EIGENSOLVER_COUNTS)
     combos: dict[str, int] = {}
     for d in stats["per_damage"]:
         combos[f"{d['attack']}|{d['level']}"] = combos.get(f"{d['attack']}|{d['level']}", 0) + 1

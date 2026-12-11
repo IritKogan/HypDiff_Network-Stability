@@ -121,8 +121,11 @@ class EigensolverSection:
     block_guard: int
     max_iter: int
     seed: int
+    dense_fallback_max_nodes: int
 
     def validate(self) -> None:
+        if self.dense_fallback_max_nodes < 0:
+            raise ConfigError("eigensolver.dense_fallback_max_nodes must be >= 0")
         if self.tol < 0 or self.dense_max_nodes < 0 or not self.residual_max > 0:
             raise ConfigError("eigensolver: tol >= 0, dense_max_nodes >= 0, residual_max > 0")
         if self.block_guard < 0 or self.max_iter < 1 or self.seed < 0:
@@ -131,7 +134,8 @@ class EigensolverSection:
     def kwargs(self) -> dict:
         """Keyword arguments of collection.data.node_features for the sparse mode."""
         return dict(eig_tol=self.tol, dense_max_nodes=self.dense_max_nodes, residual_max=self.residual_max,
-                    block_guard=self.block_guard, eig_max_iter=self.max_iter, eig_seed=self.seed)
+                    block_guard=self.block_guard, eig_max_iter=self.max_iter, eig_seed=self.seed,
+                    dense_fallback_max_nodes=self.dense_fallback_max_nodes)
 
 
 COMMUNITY_RULES = ("fixed", "per_size_capped")
