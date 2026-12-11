@@ -131,6 +131,37 @@ class EigensolverSection:
                     block_guard=self.block_guard, eig_max_iter=self.max_iter, eig_seed=self.seed)
 
 
+COMMUNITY_RULES = ("fixed", "per_size_capped")
+
+
+@dataclass(frozen=True)
+class CommunitiesSection:
+    rules: tuple[str, ...]          # rules compared in the pilot
+    fixed_k: int                    # "fixed": k = min(fixed_k, n)  (upstream HypDiff graph collections: 3)
+    per_size: int                   # "per_size_capped": k = min(cap, max(1, floor(n / per_size + 0.5)))
+    cap: int
+    chunk_size: int                 # points per block in the chunked distance computation
+    max_iter: int
+    seed: int
+
+    def validate(self) -> None:
+        if not self.rules or any(r not in COMMUNITY_RULES for r in self.rules) or len(set(self.rules)) != len(self.rules):
+            raise ConfigError(f"communities.rules must be distinct values from {COMMUNITY_RULES}")
+        if min(self.fixed_k, self.per_size, self.cap, self.chunk_size, self.max_iter) < 1 or self.seed < 0:
+            raise ConfigError("communities: fixed_k, per_size, cap, chunk_size, max_iter >= 1, seed >= 0")
+
+
+def community_count(node_count: int, rule: str, section: CommunitiesSection) -> int:
+    """Number of K-means communities of a neighbourhood with ``node_count`` nodes (never more than the nodes)."""
+    if node_count < 1:
+        raise ValueError("a neighbourhood has at least one node")
+    if rule == "fixed":
+        return min(section.fixed_k, node_count)
+    if rule == "per_size_capped":
+        return min(section.cap, node_count, max(1, int(np.floor(node_count / section.per_size + 0.5))))
+    raise ValueError(f"unknown community rule {rule!r}")
+
+
 @dataclass(frozen=True)
 class BenchmarkSection:
     group: str
@@ -141,8 +172,6 @@ class BenchmarkSection:
     include_largest: bool
     compare_old_max_nodes: int
     batch_sizes: tuple[int, ...]
-    communities_per_size: int
-    kmeans_max_iter: int
     kmeans_memory_limit_gb: float
     encoder_init_seed: int
 
@@ -161,8 +190,6 @@ class BenchmarkSection:
             raise ConfigError("benchmark.compare_old_max_nodes must be >= 0")
         if not self.kmeans_memory_limit_gb > 0:
             raise ConfigError("benchmark.kmeans_memory_limit_gb must be > 0")
-        if self.communities_per_size < 1 or self.kmeans_max_iter < 1:
-            raise ConfigError("benchmark.communities_per_size and kmeans_max_iter must be >= 1")
 
 
 @dataclass(frozen=True)
@@ -175,6 +202,7 @@ class HepthConfig:
     neighbourhood: NeighbourhoodSection
     features: FeaturesSection
     eigensolver: EigensolverSection
+    communities: CommunitiesSection
     geometry: GeometrySection
     encoder: EncoderSection
     decoder: DecoderSection

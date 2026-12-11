@@ -351,3 +351,45 @@ def test_sparse_feature_mode_columns_and_encoder_output():
         assert torch.allclose(model.encode(old, adj), model.encode(aligned, adj), atol=1e-4)
     with pytest.raises(ValueError):
         node_features(e, 400, "laplacian_degree_centre_sparse", 4, centre=3)   # no hidden defaults
+
+
+# --------------------------------------------------------------------------- communities
+
+
+def ball_points(n, d=6, seed=0, duplicates=0):
+    from hypstab.geometry import poincare as pb
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(n, d, generator=g, dtype=torch.float64) * 0.4
+    if duplicates:
+        x[-duplicates:] = x[0]                                        # identical points (as identical nodes)
+    return pb.expmap0(x, 1.0)
+
+
+@pytest.mark.parametrize("n,k,chunk,dups", [(200, 5, 7, 0), (200, 20, 64, 0), (57, 3, 1, 10), (40, 12, 13, 25)])
+def test_chunked_kmeans_equals_unchunked(n, k, chunk, dups):
+    from hypstab.models.kmeans import hyperbolic_kmeans
+    x = ball_points(n, seed=n + k, duplicates=dups)
+    full = hyperbolic_kmeans(x, k, 1.0, seed=3, max_iter=50)
+    part = hyperbolic_kmeans(x, k, 1.0, seed=3, max_iter=50, chunk_size=chunk)
+    assert torch.equal(full.labels, part.labels)
+    assert torch.equal(full.centers, part.centers)
+    assert full.iterations == part.iterations and full.converged == part.converged
+    assert part.inertia == pytest.approx(full.inertia, rel=1e-12)
+
+
+def test_unchunked_default_is_unchanged():
+    """chunk_size=None must be the original code path: compare with a re-implementation of the old argmin."""
+    from hypstab.models.kmeans import nearest_centre, pairwise_distance
+    x = ball_points(100)
+    centres = x[:4]
+    assert torch.equal(nearest_centre(x, centres, 1.0), pairwise_distance(x, centres, 1.0).argmin(dim=1))
+    with pytest.raises(ValueError):
+        nearest_centre(x, centres, 1.0, chunk_size=0)
+
+
+def test_community_count_rules():
+    section = H.CommunitiesSection(("fixed", "per_size_capped"), 3, 20, 20, 1024, 100, 0)
+    assert [H.community_count(n, "fixed", section) for n in (1, 2, 3, 500)] == [1, 2, 3, 3]
+    assert [H.community_count(n, "per_size_capped", section) for n in (1, 29, 30, 50, 410, 7928)] == [1, 1, 2, 3, 20, 20]
+    with pytest.raises(ValueError):
+        H.community_count(0, "fixed", section)

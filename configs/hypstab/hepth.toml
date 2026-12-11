@@ -51,6 +51,17 @@ block_guard = 4                          # LOBPCG block = pe_dim + 1 + this (rep
 max_iter = 5000                          # [NO SOURCE]
 seed = 20261214                          # fixed start block
 
+[communities]
+# K-means communities (centres of HypDiff's angular noise), computed from the DAMAGED graph's encoding only.
+# Two rules compared in the pilot [second chat + students 2026-12-11; values = starting points, NO SOURCE]:
+rules = ["fixed", "per_size_capped"]
+fixed_k = 3                              # upstream HypDiff graph collections (graph_hkmeanscom, k = 3)
+per_size = 20                            # PROTEINS s20 ...
+cap = 20                                 # ... capped (the uncapped rule needed ~18 GB for 7,928 nodes)
+chunk_size = 1024                        # points per block of the distance computation [NO SOURCE]
+max_iter = 100
+seed = 20261215
+
 [geometry]
 manifold = "poincare"
 curvature = 1.0
@@ -89,9 +100,7 @@ include_largest = true
 compare_old_max_nodes = 3000             # the OLD dense features / all-pairs candidates are also timed up to this size
                                          # (above it they are reported as skipped, not silently left out)
 batch_sizes = [1, 8]                     # one graph first
-communities_per_size = 20                # k = max(1, round(n / 20)) for the K-means timing [PROTEINS s20] [NO SOURCE]
-kmeans_max_iter = 100
-kmeans_memory_limit_gb = 2.0             # K-means builds an n x k x dim distance tensor (hypstab.models.kmeans); a run
-                                         # whose estimate exceeds this is recorded as "not run" with the estimate
+kmeans_memory_limit_gb = 2.0             # the UNCHUNKED K-means (n x k x dim tensor) runs only if its estimate is below
+                                         # this, else "not run" with the estimate; the chunked one always runs
                                          # (cloud sandbox: 2; set it to the machine's free memory on the laptop)
 encoder_init_seed = 0

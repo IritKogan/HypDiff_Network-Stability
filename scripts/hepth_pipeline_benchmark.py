@@ -11,7 +11,9 @@ What it does (benchmark.group = validation only; test windows are never built):
      the leakage checks (hypstab.collection.hepth.check_example) on all of them;
   2. picks the neighbourhoods closest to benchmark.target_sizes (+ the largest) and times, one by one:
      neighbourhood, features (sparse), features OLD dense path, candidates direct, candidates OLD all-pairs,
-     encoder forward per batch size (UNTRAINED encoder: cost only), K-means communities, Fermi-Dirac scoring of the
+     encoder forward per batch size (UNTRAINED encoder: cost only), K-means communities per rule
+     (communities.rules) unchunked and chunked, each in a FRESH process so its measured peak memory is its own
+     (cluster sizes from an untrained encoder are mechanics only, not a quality check), Fermi-Dirac scoring of the
      candidates, and the whole chain for one graph;
   3. writes benchmark.csv (one row per example x stage x batch: status, seconds, numpy peak MB (tracemalloc),
      process peak RSS MB where the platform reports it, CUDA peak MB), sizes.csv (every neighbourhood: nodes,
@@ -65,6 +67,78 @@ def rss_peak_mb() -> float | None:
             return psutil.Process().memory_info().peak_wset / 2**20
         except Exception:
             return None
+
+
+def current_rss_mb() -> float | None:
+    try:
+        import psutil
+        return psutil.Process().memory_info().rss / 2**20
+    except Exception:
+        try:
+            with open("/proc/self/statm") as handle:
+                import os
+                return int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+        except Exception:
+            return None
+
+
+def _kmeans_child(points, k, c, seed, max_iter, manifold, chunk, device, queue):
+    """Runs in a FRESH process (multiprocessing spawn, also on Windows) so that its peak memory is its own."""
+    import torch as _torch
+    from hypstab.models.kmeans import hyperbolic_kmeans as _km
+    x = _torch.as_tensor(points, device=device)
+    if device.startswith("cuda"):
+        _torch.cuda.reset_peak_memory_stats()
+        _torch.cuda.synchronize()
+    import threading
+    before = current_rss_mb()
+    peak = [before or 0.0]
+    stop = threading.Event()
+
+    def sample():                     # ru_maxrss is inherited across fork/exec on Linux -> sample the RSS instead
+        while not stop.is_set():
+            value = current_rss_mb()
+            if value is not None and value > peak[0]:
+                peak[0] = value
+            time.sleep(0.002)
+    sampler = threading.Thread(target=sample, daemon=True)
+    sampler.start()
+    start = time.perf_counter()
+    try:
+        result = _km(x, k, c, seed, max_iter, manifold=manifold, chunk_size=chunk)
+        if device.startswith("cuda"):
+            _torch.cuda.synchronize()
+        sizes = _torch.bincount(result.labels, minlength=k).cpu().numpy()
+        out = {"status": "ok", "seconds": time.perf_counter() - start, "iterations": result.iterations,
+               "converged": result.converged, "empty_clusters": int((sizes == 0).sum()),
+               "cluster_size_min": int(sizes.min()), "cluster_size_max": int(sizes.max()),
+               "labels": result.labels.cpu().numpy()}
+    except Exception as error:
+        out = {"status": f"error: {type(error).__name__}: {str(error)[:160]}", "seconds": time.perf_counter() - start}
+    stop.set()
+    sampler.join()
+    out["rss_before_mb"], out["process_peak_rss_mb"] = before, (peak[0] if before is not None else None)
+    out["cuda_peak_mb"] = _torch.cuda.max_memory_allocated() / 2**20 if device.startswith("cuda") else None
+    queue.put(out)
+
+
+def kmeans_isolated(points: torch.Tensor, k: int, config, chunk: int | None, device: torch.device,
+                    timeout: float = 3600.0) -> dict:
+    import multiprocessing as mp
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    proc = ctx.Process(target=_kmeans_child, args=(points.detach().cpu().numpy(), k, config.geometry.curvature,
+                                                     config.communities.seed, config.communities.max_iter,
+                                                     config.geometry.manifold, chunk, str(device), queue))
+    proc.start()
+    try:
+        out = queue.get(timeout=timeout)
+    except Exception:
+        out = {"status": f"failed: process exit code {proc.exitcode} (killed or out of memory?)"}
+    proc.join(10)
+    if proc.is_alive():
+        proc.kill()
+    return out
 
 
 def timed(fn, device: torch.device):
@@ -194,20 +268,35 @@ def main() -> None:
                 points = out
         if points is None:
             continue
-        k = max(1, int(np.floor(n / b.communities_per_size + 0.5)))
-        estimate_gb = 3 * n * k * points.shape[1] * 8 / 2**30      # (n, k, dim) float64 broadcast + temporaries
-        if estimate_gb > b.kmeans_memory_limit_gb:
-            rows.append({"example": label, "nodes": n, "stage": "kmeans_communities", "batch": 1,
-                         "status": f"not run: estimated {estimate_gb:.1f} GB > kmeans_memory_limit_gb (k={k})"})
-            print(f"{label:>12} n={n:>5} kmeans_communities NOT RUN: estimated {estimate_gb:.1f} GB (k={k})", flush=True)
-            k_ok = False
-        else:
-            k_ok = True
-        if k_ok:
-            _, m = timed(lambda: hyperbolic_kmeans(points, k, config.geometry.curvature, b.encoder_init_seed,
-                                                   b.kmeans_max_iter, manifold=config.geometry.manifold), device)
-            m["status"] += f" (k={k})"
-            record("kmeans_communities", m)
+        labels_by_rule = {}
+        for rule in config.communities.rules:
+            k = H.community_count(n, rule, config.communities)
+            estimate_gb = 3 * n * k * points.shape[1] * 8 / 2**30      # (n, k, dim) float64 + temporaries
+            for chunk in (None, config.communities.chunk_size):
+                stage = f"kmeans_{rule}_{'chunked' if chunk else 'unchunked'}"
+                if chunk is None and estimate_gb > b.kmeans_memory_limit_gb:
+                    rows.append({"example": label, "nodes": n, "stage": stage, "batch": 1,
+                                 "status": f"not run: estimated {estimate_gb:.2f} GB > limit (k={k})"})
+                    print(f"{label:>12} n={n:>5} {stage:<28} NOT RUN (estimated {estimate_gb:.2f} GB, k={k})",
+                          flush=True)
+                    continue
+                out = kmeans_isolated(points, k, config, chunk, device)
+                labels = out.pop("labels", None)
+                if labels is not None:
+                    if rule in labels_by_rule:
+                        out["same_labels_as_unchunked"] = bool(np.array_equal(labels, labels_by_rule[rule]))
+                    labels_by_rule[rule] = labels
+                out["status"] = f"{out['status']} (k={k}, estimate {estimate_gb:.2f} GB)"
+                out["memory_increase_mb"] = (None if out.get("process_peak_rss_mb") is None
+                                             or out.get("rss_before_mb") is None
+                                             else out["process_peak_rss_mb"] - out["rss_before_mb"])
+                rows.append({"example": label, "nodes": n, "edges": len(ex.edges), "stage": stage, "batch": 1, **out})
+                print(f"{label:>12} n={n:>5} {stage:<28} {out['status']} {out.get('seconds', 0):.2f}s "
+                      f"peak+{out['memory_increase_mb'] or 0:.0f}MB empty={out.get('empty_clusters')} "
+                      f"sizes {out.get('cluster_size_min')}..{out.get('cluster_size_max')} "
+                      f"same={out.get('same_labels_as_unchunked')}", flush=True)
+        k = H.community_count(n, config.communities.rules[0], config.communities)
+        k_ok = True
         pairs = torch.as_tensor(ex.candidates, device=device)
         _, m = timed(lambda: model.edge_logits(points, pairs), device)
         record("fermi_dirac_scores", m)
@@ -218,13 +307,13 @@ def main() -> None:
             with torch.no_grad():
                 p = model.encode(x, adj)
                 if k_ok:
-                    hyperbolic_kmeans(p, k, config.geometry.curvature, b.encoder_init_seed, b.kmeans_max_iter,
-                                      manifold=config.geometry.manifold)
+                    hyperbolic_kmeans(p, k, config.geometry.curvature, config.communities.seed,
+                                      config.communities.max_iter, manifold=config.geometry.manifold,
+                                      chunk_size=config.communities.chunk_size)
                 cand = torch.as_tensor(H.centre_candidates(ex.edges, n, ex.centre_local), device=device)
                 return model.edge_logits(p, cand)
         _, m = timed(whole, device)
-        if not k_ok:
-            m["status"] += " (without K-means)"
+        m["status"] += f" (K-means rule {config.communities.rules[0]}, chunked)"
         record("whole_chain_one_graph", m)
 
     pd.DataFrame(rows).to_csv(run_dir / "benchmark.csv", index=False)

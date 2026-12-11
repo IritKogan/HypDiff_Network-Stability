@@ -46,6 +46,19 @@ def pairwise_distance(points: Tensor, centers: Tensor, c: float, geo=pb) -> Tens
     return geo.distance(points[:, None, :], centers[None, :, :], c)
 
 
+def nearest_centre(points: Tensor, centers: Tensor, c: float, geo=pb, chunk_size: int | None = None) -> Tensor:
+    """argmin over centres of the geodesic distance, (n,). ``chunk_size`` = points per block (HepTh pilot
+    2026-12-11: the full (n, k, d) broadcast needed ~18 GB for n = 7,928, k = 396); None = one block, i.e. exactly
+    ``pairwise_distance(...).argmin(dim=1)``. Every block uses the same elementwise operations, so the result is the
+    same for any chunk size (tested)."""
+    if chunk_size is None:
+        return pairwise_distance(points, centers, c, geo).argmin(dim=1)
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be >= 1")
+    return torch.cat([pairwise_distance(points[i:i + chunk_size], centers, c, geo).argmin(dim=1)
+                      for i in range(0, points.shape[0], chunk_size)])
+
+
 def frechet_mean(points: Tensor, c: float, init: Tensor, max_steps: int = 100, tol: float = 1e-9,
                  geo=pb) -> Tensor:
     """Karcher mean of points (m, d) on the Poincare ball, started at ``init`` (d,)."""
@@ -83,8 +96,11 @@ def hyperbolic_kmeans(
     frechet_steps: int = 100,
     frechet_tol: float = 1e-9,
     manifold: str = "poincare",
+    chunk_size: int | None = None,
 ) -> KMeansResult:
-    """Cluster points (n, d) inside the Poincare ball (or in flat space, manifold "euclidean"). float64."""
+    """Cluster points (n, d) inside the Poincare ball (or in flat space, manifold "euclidean"). float64.
+    ``chunk_size`` (optional, default None = the original single-block computation) bounds the memory of the
+    point-centre distances; the clustering is identical for every chunk size."""
     geo = get_geometry(manifold)
     x = points.detach().to(torch.float64)
     if not torch.isfinite(x).all():
@@ -93,7 +109,7 @@ def hyperbolic_kmeans(
         raise ValueError("hyperbolic_kmeans: points must lie inside the ball")
     rng = np.random.default_rng(seed)
     centers = kmeanspp_init(x, k, c, rng, geo)
-    labels = pairwise_distance(x, centers, c, geo).argmin(dim=1)
+    labels = nearest_centre(x, centers, c, geo, chunk_size)
     converged = False
     iterations = 0
     for iterations in range(1, max_iter + 1):
@@ -101,13 +117,18 @@ def hyperbolic_kmeans(
         centers = torch.stack(
             [frechet_mean(x[labels == j], c, centers[j], frechet_steps, frechet_tol, geo) for j in range(k)]
         )
-        new_labels = pairwise_distance(x, centers, c, geo).argmin(dim=1)
+        new_labels = nearest_centre(x, centers, c, geo, chunk_size)
         if torch.equal(new_labels, labels):
             converged = True
             break
         labels = new_labels
-    distances = pairwise_distance(x, centers, c, geo)
-    inertia = float(distances.gather(1, labels[:, None]).pow(2).sum())
+    if chunk_size is None:
+        distances = pairwise_distance(x, centers, c, geo)
+        inertia = float(distances.gather(1, labels[:, None]).pow(2).sum())
+    else:
+        inertia = float(sum(pairwise_distance(x[i:i + chunk_size], centers, c, geo)
+                            .gather(1, labels[i:i + chunk_size, None]).pow(2).sum()
+                            for i in range(0, x.shape[0], chunk_size)))
     return KMeansResult(
         centers=centers.to(points.dtype),
         labels=labels,
