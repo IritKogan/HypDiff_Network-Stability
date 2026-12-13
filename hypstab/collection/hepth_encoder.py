@@ -361,3 +361,41 @@ def pe_table(rows: list[dict], examples: list[Example]) -> list[dict]:
             recovered[k] += int(key in added)
     return [{"method": k[0], "attack": k[1], "level": k[2], "edge_key": k[3], "removed": v,
              "recovered": recovered[k], "p_e": recovered[k] / v} for k, v in removed.items()]
+
+
+def with_features(examples: list[Example], config) -> list[Example]:
+    """The same examples (same damages, centres, candidates, labels) with features of ``config.features`` - to score
+    another encoder (e.g. the previous feature mode) on exactly the same examples."""
+    f = config.features
+    out = []
+    for e in examples:
+        feats = node_features(e.ex.edges.astype(np.int64), len(e.ex.nodes), f.mode, f.pe_dim, centre=e.ex.centre_local,
+                              **config.eigensolver.kwargs())
+        out.append(dataclasses.replace(e, features=feats))
+    return out
+
+
+def paired_by_window(rows: list[dict], method_a: str, method_b: str) -> dict:
+    """Per (attack, level): recovery of a minus b in every window (same examples), pooled difference and the number
+    of windows where a is higher. Rows of a and b must cover the same examples (checked)."""
+    out = {}
+    key = lambda r: (r["window"], r["attack"], r["level"], r["series"], r["centre"])
+    a_rows = {key(r): r for r in rows if r["method"] == method_a}
+    b_rows = {key(r): r for r in rows if r["method"] == method_b}
+    if set(a_rows) != set(b_rows):
+        raise ValueError(f"{method_a} and {method_b} were not evaluated on the same examples")
+    for attack, level in sorted({(k[1], k[2]) for k in a_rows}):
+        per_window = {}
+        for w in sorted({k[0] for k in a_rows if k[1] == attack and k[2] == level}):
+            ks = [k for k in a_rows if k[0] == w and k[1] == attack and k[2] == level]
+            m = sum(a_rows[k]["m"] for k in ks)
+            per_window[int(w)] = (sum(a_rows[k]["expected_hits"] for k in ks)
+                                  - sum(b_rows[k]["expected_hits"] for k in ks)) / max(m, 1)
+        ks = [k for k in a_rows if k[1] == attack and k[2] == level]
+        m = sum(a_rows[k]["m"] for k in ks)
+        out[f"{attack}|{level}"] = {
+            "pooled_difference": (sum(a_rows[k]["expected_hits"] for k in ks)
+                                  - sum(b_rows[k]["expected_hits"] for k in ks)) / max(m, 1),
+            "per_window": per_window, "windows_a_higher": int(sum(v > 0 for v in per_window.values())),
+            "windows": len(per_window)}
+    return out

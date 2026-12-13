@@ -211,3 +211,73 @@ def test_holdout_series_are_new_damages(setup):
     assert {e.series for e in hold} == set(range(et.val_series, et.val_series + et.holdout_val_series))
     with pytest.raises(ValueError):
         HE.build_examples(cit, split, config, "train", holdout=True)
+
+
+def test_paired_by_window_and_with_features(setup):
+    cit, config, split, train, val, *_ = setup
+    import dataclasses
+    other = dataclasses.replace(config, features=dataclasses.replace(config.features,
+                                                                     mode="laplacian_degree_centre_cn_sparse"))
+    moved = HE.with_features(val, other)
+    assert [(e.window, e.series, e.ex.centre) for e in moved] == [(e.window, e.series, e.ex.centre) for e in val]
+    assert all(m.features.shape[1] == e.features.shape[1] + 1 for m, e in zip(moved, val))
+    scores = [np.arange(len(e.ex.candidates), dtype=float) for e in val]
+    rows = HE.evaluate(val, scores, 1, "a") + HE.evaluate(val, scores, 1, "b")
+    paired = HE.paired_by_window(rows, "a", "b")
+    assert all(v["pooled_difference"] == 0 and v["windows_a_higher"] == 0 for v in paired.values())
+    with pytest.raises(ValueError):
+        HE.paired_by_window(rows[:-1], "a", "b")                      # not the same examples
+
+
+def _write_synthetic(tmp_path):
+    import gzip
+    cit = synthetic_citations()
+    rows = np.stack([cit.papers[cit.src], cit.papers[cit.dst]], axis=1)
+    path = tmp_path / "edges.txt.gz"
+    with gzip.open(path, "wt") as handle:
+        handle.write("# synthetic\n")
+        for a, b in rows.tolist():
+            handle.write(f"{a}\t{b}\n")
+    return path, len(cit.papers), len(rows)
+
+
+def _run_script(args):
+    import subprocess
+    import sys
+    script = Path(__file__).resolve().parents[2] / "scripts" / "hepth_encoder.py"
+    return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, timeout=600)
+
+
+def test_script_resumes_at_the_evaluation_and_compares_runs(tmp_path):
+    """Training finished (encoder.pt written) but the run stopped before the evaluation ended: --resume evaluates
+    from encoder.pt and gives the same evaluation; --compare-run adds the earlier encoder on the same examples."""
+    path, papers, rows = _write_synthetic(tmp_path)
+    common = ["--config", str(CONFIG), "--edges", str(path), "--set", f"data.expected_papers={papers}",
+              "--set", f"data.expected_rows={rows}", "--set", "encoder.max_epochs=2", "--set", "encoder.dim=16",
+              "--set", "split.train_share=0.6", "--set", "split.validation_share=0.2",
+              "--set", "encoder_training.train_first_year=1995", "--set", "encoder_training.max_centres_per_damage=5",
+              "--set", "encoder_training.val_max_centres_per_damage=5", "--set", "encoder_training.val_series=1",
+              "--set", "encoder_training.holdout_val_series=1", "--set", "features.pe_dim=2",
+              "--set", "run.device='cpu'"]
+    first = _run_script(common + ["--run-dir", str(tmp_path / "a")])
+    assert first.returncode == 0, first.stderr[-2000:]
+    before = (tmp_path / "a" / "evaluation.csv").read_text()
+    (tmp_path / "a" / "summary.json").unlink()                         # "stopped during the evaluation"
+    again = _run_script(common + ["--run-dir", str(tmp_path / "a"), "--resume"])
+    assert again.returncode == 0, again.stderr[-2000:]
+    assert "resuming at the evaluation" in again.stdout
+    assert (tmp_path / "a" / "evaluation.csv").read_text() == before
+    assert (tmp_path / "a" / "repairs_holdout.npz").exists()
+    old_config = tmp_path / "a" / "config.toml"                        # a run saved before holdout_val_series existed
+    old_config.write_text("\n".join(l for l in old_config.read_text().splitlines()
+                                     if not l.startswith("holdout_val_series")) + "\n")
+    cn = _run_script(common + ["--run-dir", str(tmp_path / "b"), "--set",
+                               "features.mode='laplacian_degree_centre_cn_sparse'", "--compare-run", str(tmp_path / "a")])
+    assert cn.returncode == 0, cn.stderr[-2000:]
+    assert "encoder_training.holdout_val_series" in cn.stdout              # the fill is reported
+    import json
+    summary = json.loads((tmp_path / "b" / "summary.json").read_text())
+    assert "encoder_minus_encoder_previous" in summary["paired"]["holdout"]
+    bad = _run_script(common + ["--run-dir", str(tmp_path / "c"), "--set", "damage.seed=1",
+                                "--compare-run", str(tmp_path / "a")])
+    assert bad.returncode != 0 and "differs in more than the features" in (bad.stderr + bad.stdout)

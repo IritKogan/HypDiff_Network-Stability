@@ -3,7 +3,10 @@
 Usage (from the repository root):
     python scripts/hepth_encoder.py --config configs/hypstab/hepth.toml [--edges PATH] [--run-dir DIR]
         [--smoke]                       the LAST 3 training windows, 1 validation window, 10 centres per damage, 3 epochs
-        [--resume]                      continue an interrupted run from its checkpoint.pt (same config required)
+        [--resume]                      continue an interrupted run (same config, data and tracked code required):
+                                        from checkpoint.pt during training, or from encoder.pt at the evaluation
+        [--compare-run DIR]             also evaluate an earlier run's encoder (DIR/encoder.pt, DIR/config.toml; the
+                                        config may differ only in the features) on the SAME examples, paired
         [--set section.key=value ...]   override config values (TOML syntax); saved in the run's config.toml
 
 Never reads a test window. Saves in the run directory: config.toml, run_info.json, examples.json (counts, coverage,
@@ -100,6 +103,71 @@ def summarise(rows: list[dict]) -> dict:
     return out
 
 
+def peak_rss_mb() -> float | None:
+    """Peak resident memory of THIS process so far (Linux ru_maxrss, Windows psutil peak_wset), or None."""
+    try:
+        import resource
+        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+    except ImportError:
+        try:
+            import psutil
+            return round(psutil.Process().memory_info().peak_wset / 2**20)
+        except Exception:
+            return None
+
+
+def evaluate_all(examples, model, config, device, previous=None) -> list[dict]:
+    """Every method on the same examples: encoder, encoder_previous (if given: (model, config)), adamic_adar,
+    common_neighbours, random."""
+    et = config.encoder_training
+    rows = HE.evaluate(examples, HE.model_scores(model, examples, config, device, et.batch_max_nodes), et.tie_seed,
+                       "encoder")
+    if previous is not None:
+        prev_model, prev_config = previous
+        prev_examples = HE.with_features(examples, prev_config)
+        rows += HE.evaluate(prev_examples, HE.model_scores(prev_model, prev_examples, prev_config, device,
+                                                           et.batch_max_nodes), et.tie_seed, "encoder_previous")
+    for kind in ("adamic_adar", "common_neighbours"):
+        rows += HE.evaluate(examples, [HE.adamic_adar(e.ex, kind) for e in examples], et.tie_seed, kind)
+    rows += HE.evaluate(examples, [np.zeros(len(e.ex.candidates)) for e in examples], et.tie_seed, "random")
+    return rows
+
+
+LATER_KEYS = [("encoder_training", "holdout_val_series")]     # added in 7d05eae (after the first encoder run)
+
+
+def load_previous(run: Path, config, device):
+    """Encoder of an earlier run for the paired comparison. Its config must equal this one except features.mode /
+    pe settings and run.name (same data, split, windows, damages, examples)."""
+    from hypstab.training.autoencoder import build_autoencoder
+    import tomllib
+    raw = tomllib.loads((run / "config.toml").read_text(encoding="utf-8"))
+    filled = []
+    for section, key in LATER_KEYS:              # keys added after that run: the value the earlier code used = absent
+        if key not in raw.get(section, {}):
+            raw.setdefault(section, {})[key] = getattr(getattr(config, section), key)
+            filled.append(f"{section}.{key}")
+    if filled:
+        print(f"[compare-run] keys added after that run, filled from this config (they did not exist then): {filled}",
+              flush=True)
+    prev = H.hepth_config_from_dict(raw)
+    a, b = H.config_to_dict(prev), H.config_to_dict(config)
+    for d in (a, b):
+        d["features"] = {}
+        d["run"] = {k: v for k, v in d["run"].items() if k != "name"}
+        d["data"] = {k: v for k, v in d["data"].items() if k != "edges_path"}
+        d["eigensolver"] = {k: v for k, v in d["eigensolver"].items() if k != "dense_fallback_max_nodes"}
+    if a != b:
+        diff = sorted(f"{s}.{k}" for s in b for k in set(a.get(s, {})) | set(b[s]) if a.get(s, {}).get(k) != b[s].get(k))
+        raise SystemExit(f"--compare-run: {run} differs in more than the features: {diff}")
+    state = torch.load(run / "encoder.pt", map_location="cpu", weights_only=True)
+    dim = state[next(k for k in state if k.endswith("weight"))].shape[1]
+    model = build_autoencoder(dim, prev).to(device)
+    model.load_state_dict(state)
+    model.eval()
+    return model, prev
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
@@ -107,9 +175,12 @@ def main() -> None:
     parser.add_argument("--run-dir")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--compare-run", help="an earlier run directory (encoder.pt + config.toml) to evaluate on "
+                                              "the same examples (paired)")
     parser.add_argument("--set", action="append", default=[])
     args = parser.parse_args()
 
+    import gc
     import tomllib
     import pandas as pd
     raw = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -120,19 +191,22 @@ def main() -> None:
     config = H.hepth_config_from_dict(apply_overrides(raw, args.set))
     run_dir = Path(args.run_dir or Path(config.run.output_root) / f"{config.run.name}_encoder{'_smoke' if args.smoke else ''}")
     run_dir.mkdir(parents=True, exist_ok=True)
-    if (run_dir / "encoder.pt").exists():
-        raise SystemExit(f"{run_dir} already holds a trained encoder; choose another --run-dir")
+    if (run_dir / "summary.json").exists():
+        raise SystemExit(f"{run_dir} holds a finished run; choose another --run-dir")
     import hashlib
     data_sha = hashlib.sha256(Path(config.data.edges_path).read_bytes()).hexdigest()
     toml_text = H.hepth_config_to_toml(config)
     device = resolve_device(config.run.device)
     info = {"git": git_info(), "versions": library_versions(), "device": str(device), "smoke": args.smoke,
             "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None, "argv": sys.argv,
-            "data_sha256": data_sha, "code_state": code_state()}
+            "data_sha256": data_sha, "code_state": code_state(),
+            "code_state_note": "tracked_changes_sha256 covers changes to files git tracks; NEW untracked files "
+                               "(even code) are only listed in status_lines, not hashed"}
+    started = (run_dir / "checkpoint.pt").exists() or (run_dir / "encoder.pt").exists()
     if args.resume:
         # every check BEFORE anything is written: the interrupted run's records are never overwritten
-        if not (run_dir / "checkpoint.pt").exists():
-            raise SystemExit(f"--resume: no checkpoint.pt in {run_dir}")
+        if not started:
+            raise SystemExit(f"--resume: nothing to resume in {run_dir} (no checkpoint.pt / encoder.pt)")
         if (run_dir / "config.toml").read_text(encoding="utf-8") != toml_text:
             raise SystemExit("--resume: the config differs from the interrupted run's config.toml")
         first = json.loads((run_dir / "run_info.json").read_text(encoding="utf-8"))
@@ -146,60 +220,90 @@ def main() -> None:
         number = len(list(run_dir.glob("run_info_resume_*.json"))) + 1
         (run_dir / f"run_info_resume_{number}.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     else:
-        if (run_dir / "checkpoint.pt").exists():
+        if started:
             raise SystemExit(f"{run_dir} holds an interrupted run; use --resume or another --run-dir")
         (run_dir / "config.toml").write_text(toml_text, encoding="utf-8")
         (run_dir / "run_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    previous = load_previous(Path(args.compare_run), config, device) if args.compare_run else None
+
     start = time.time()
+    memory = {}
     cit = H.load_hepth(config.data)
     split = H.chronological_split(cit.month, config.split)
-    limits = dict(limit_windows=3, centre_cap=10) if args.smoke else {}
-    train_ex, train_stats = HE.build_examples(cit, split, config, "train", **limits)
+    et = config.encoder_training
     limits_val = dict(limit_windows=1, centre_cap=10) if args.smoke else {}
     val_ex, val_stats = HE.build_examples(cit, split, config, "validation", **limits_val)
+    stats_path = run_dir / ("examples.json" if not (run_dir / "examples.json").exists() else "examples_resume.json")
     stats = {"data": {"path": config.data.edges_path, "sha256": data_sha,
                       "source": "SNAP cit-HepTh (https://snap.stanford.edu/data/cit-HepTh.html)"},
-             "citations": cit.stats, "split": vars(split), "train_first_year": config.encoder_training.train_first_year,
-             "train": train_stats, "validation": val_stats, "seconds_to_build": time.time() - start,
-             "process_rss_mb_after_build": _rss_mb()}
-    (run_dir / "examples.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
-    print(f"examples: train {train_stats['examples']} (without covered positive "
-          f"{train_stats['no_covered_positive']}), validation {val_stats['examples']}; all leakage checks passed; "
-          f"{stats['seconds_to_build']:.0f} s; arrays {(train_stats['array_bytes'] + val_stats['array_bytes']) / 2**20:.0f} MB; "
-          f"process RSS {stats['process_rss_mb_after_build']} MB", flush=True)
+             "citations": cit.stats, "split": vars(split), "train_first_year": et.train_first_year,
+             "validation": val_stats}
 
-    model, history = HE.train_encoder(train_ex, val_ex, config, device, log=lambda m: print(m, flush=True),
-                                      checkpoint_path=run_dir / "checkpoint.pt", resume=args.resume)
-    torch.save(model.state_dict(), run_dir / "encoder.pt")
-    pd.DataFrame(history.pop("history")).to_csv(run_dir / "history.csv", index=False)
+    if not (run_dir / "encoder.pt").exists():                       # ---- phase 1: training (resumable per epoch)
+        limits = dict(limit_windows=3, centre_cap=10) if args.smoke else {}
+        train_ex, train_stats = HE.build_examples(cit, split, config, "train", **limits)
+        stats["train"] = train_stats
+        stats["seconds_to_build"] = time.time() - start
+        memory["rss_mb_after_build"], memory["peak_rss_mb_after_build"] = _rss_mb(), peak_rss_mb()
+        stats["memory"] = memory
+        stats_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        print(f"examples: train {train_stats['examples']} (without covered positive "
+              f"{train_stats['no_covered_positive']}), validation {val_stats['examples']}; all leakage checks passed; "
+              f"{stats['seconds_to_build']:.0f} s; arrays {(train_stats['array_bytes'] + val_stats['array_bytes']) / 2**20:.0f} MB; "
+              f"process RSS {memory['rss_mb_after_build']} MB", flush=True)
+        model, history = HE.train_encoder(train_ex, val_ex, config, device, log=lambda m: print(m, flush=True),
+                                          checkpoint_path=run_dir / "checkpoint.pt", resume=args.resume)
+        pd.DataFrame(history.pop("history")).to_csv(run_dir / "history.csv", index=False)
+        (run_dir / "training.json").write_text(json.dumps(history, indent=2, default=float), encoding="utf-8")
+        torch.save(model.state_dict(), run_dir / "encoder.pt")      # written LAST: marks the training as finished
+        del train_ex
+        gc.collect()                                                # training examples are not needed any more
+    else:                                                           # ---- training finished earlier: evaluation only
+        from hypstab.training.autoencoder import build_autoencoder
+        print("[hepth encoder] encoder.pt found: training already finished, resuming at the evaluation", flush=True)
+        history = json.loads((run_dir / "training.json").read_text(encoding="utf-8"))
+        model = build_autoencoder(val_ex[0].features.shape[1], config).to(device)
+        model.load_state_dict(torch.load(run_dir / "encoder.pt", map_location="cpu", weights_only=True))
+        model.eval()
+    memory["rss_mb_before_evaluation"] = _rss_mb()
 
-    et = config.encoder_training
-    rows = HE.evaluate(val_ex, HE.model_scores(model, val_ex, config, device, et.batch_max_nodes), et.tie_seed,
-                       "encoder")
-    for kind in ("adamic_adar", "common_neighbours"):
-        rows += HE.evaluate(val_ex, [HE.adamic_adar(e.ex, kind) for e in val_ex], et.tie_seed, kind)
-    rows += HE.evaluate(val_ex, [np.zeros(len(e.ex.candidates)) for e in val_ex], et.tie_seed, "random")
+    # ---- phase 2: evaluation (validation series used for early stopping)
+    rows = evaluate_all(val_ex, model, config, device, previous)
+    np.savez_compressed(run_dir / "repairs.npz", **{f"{i}": np.array(r["added_keys"], dtype=np.int64)
+                                                    for i, r in enumerate(rows)})
+    methods = sorted({r["method"] for r in rows})
+    pe_rows = []
+    for method in methods:
+        pe_rows += HE.pe_table([r for r in rows if r["method"] == method], val_ex)
+    pd.DataFrame(pe_rows).to_csv(run_dir / "pe.csv", index=False)
+    pd.DataFrame([{k: v for k, v in r.items() if k != "added_keys"} for r in rows]).to_csv(
+        run_dir / "evaluation.csv", index=False)
+
+    # ---- phase 3: holdout series (never used for early stopping)
     holdout_rows = []
     if et.holdout_val_series > 0:
         hold_ex, hold_stats = HE.build_examples(cit, split, config, "validation", holdout=True, **limits_val)
         stats["holdout"] = hold_stats
-        (run_dir / "examples.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
-        holdout_rows = HE.evaluate(hold_ex, HE.model_scores(model, hold_ex, config, device, et.batch_max_nodes),
-                                   et.tie_seed, "encoder")
-        for kind in ("adamic_adar", "common_neighbours"):
-            holdout_rows += HE.evaluate(hold_ex, [HE.adamic_adar(e.ex, kind) for e in hold_ex], et.tie_seed, kind)
-        holdout_rows += HE.evaluate(hold_ex, [np.zeros(len(e.ex.candidates)) for e in hold_ex], et.tie_seed, "random")
+        memory["rss_mb_after_holdout_build"] = _rss_mb()
+        holdout_rows = evaluate_all(hold_ex, model, config, device, previous)
+        np.savez_compressed(run_dir / "repairs_holdout.npz",
+                            **{f"{i}": np.array(r["added_keys"], dtype=np.int64) for i, r in enumerate(holdout_rows)})
         pd.DataFrame([{k: v for k, v in r.items() if k != "added_keys"} for r in holdout_rows]).to_csv(
             run_dir / "evaluation_holdout.csv", index=False)
-    np.savez_compressed(run_dir / "repairs.npz", **{f"{i}": np.array(r["added_keys"], dtype=np.int64)
-                                                    for i, r in enumerate(rows)})
-    examples_per_method = val_ex * 4
-    pd.DataFrame(HE.pe_table(rows, examples_per_method)).to_csv(run_dir / "pe.csv", index=False)
-    pd.DataFrame([{k: v for k, v in r.items() if k != "added_keys"} for r in rows]).to_csv(
-        run_dir / "evaluation.csv", index=False)
-    summary = {"training": history, "results": summarise(rows),
-               "results_holdout_series": summarise(holdout_rows) if holdout_rows else None,
-               "seconds_total": time.time() - start}
+    memory["peak_rss_mb_end"] = peak_rss_mb()
+    stats["memory"] = memory
+    stats_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+
+    paired = {}
+    for name, rs in (("validation", rows), ("holdout", holdout_rows)):
+        if not rs:
+            continue
+        paired[name] = {"encoder_minus_adamic_adar": HE.paired_by_window(rs, "encoder", "adamic_adar")}
+        if previous is not None:
+            paired[name]["encoder_minus_encoder_previous"] = HE.paired_by_window(rs, "encoder", "encoder_previous")
+    summary = {"training": history, "compare_run": args.compare_run, "results": summarise(rows),
+               "results_holdout_series": summarise(holdout_rows) if holdout_rows else None, "paired": paired,
+               "memory": memory, "seconds_total_this_process": time.time() - start}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
     for key, value in summary["results"].items():
         print(f"{key:<45} recovery {value['recovery_expected']:.3f} (realised {value['recovery_realised']:.3f}) "
@@ -208,6 +312,13 @@ def main() -> None:
         if key.endswith("|0.3"):
             print(f"HOLDOUT {key:<37} recovery {value['recovery_expected']:.3f} coverage {value['coverage']:.3f}",
                   flush=True)
+    for name, block in paired.items():
+        for comparison, values in block.items():
+            for key, v in values.items():
+                if key.endswith("|0.3"):
+                    print(f"PAIRED {name} {comparison} {key}: {v['pooled_difference']:+.3f} "
+                          f"(higher in {v['windows_a_higher']}/{v['windows']} windows)", flush=True)
+    print(f"memory: {memory}", flush=True)
     print(f"done -> {run_dir}", flush=True)
 
 
