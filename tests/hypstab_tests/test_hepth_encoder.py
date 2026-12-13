@@ -281,3 +281,34 @@ def test_script_resumes_at_the_evaluation_and_compares_runs(tmp_path):
     bad = _run_script(common + ["--run-dir", str(tmp_path / "c"), "--set", "damage.seed=1",
                                 "--compare-run", str(tmp_path / "a")])
     assert bad.returncode != 0 and "differs in more than the features" in (bad.stderr + bad.stdout)
+    # --compare-run is locked for a resume of run b: absent, or another encoder file -> refused
+    (tmp_path / "b" / "summary.json").unlink()
+    cn_args = common + ["--run-dir", str(tmp_path / "b"), "--set", "features.mode='laplacian_degree_centre_cn_sparse'"]
+    missing = _run_script(cn_args + ["--resume"])
+    assert missing.returncode != 0 and "--compare-run differs" in (missing.stderr + missing.stdout)
+    import shutil
+    shutil.copytree(tmp_path / "a", tmp_path / "a2")
+    other = _run_script(cn_args + ["--resume", "--compare-run", str(tmp_path / "a2")])
+    assert other.returncode != 0 and "--compare-run differs" in (other.stderr + other.stdout)   # other path
+    ok = _run_script(cn_args + ["--resume", "--compare-run", str(tmp_path / "a")])
+    assert ok.returncode == 0, ok.stderr[-2000:]
+
+
+def test_atomic_writes_leave_no_partial_final_file(tmp_path, monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("hepth_encoder_script",
+                                                  Path(__file__).resolve().parents[2] / "scripts" / "hepth_encoder.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    target = tmp_path / "summary.json"
+    script.atomic_write_text(target, "complete")
+    assert target.read_text() == "complete" and not (tmp_path / "summary.json.tmp").exists()
+
+    def broken_save(obj, path):                                    # power cut in the middle of the write
+        Path(path).write_bytes(b"partial")
+        raise OSError("interrupted")
+    monkeypatch.setattr(script.torch, "save", broken_save)
+    with pytest.raises(OSError):
+        script.atomic_torch_save({"x": 1}, tmp_path / "encoder.pt")
+    assert not (tmp_path / "encoder.pt").exists()                   # the final name never holds a partial file
+

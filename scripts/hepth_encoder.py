@@ -103,6 +103,36 @@ def summarise(rows: list[dict]) -> dict:
     return out
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write to a temporary file in the same folder, then rename: the final name appears only when complete."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def atomic_torch_save(obj, path: Path) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    tmp.replace(path)
+
+
+def file_sha256(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def compare_lock(run: Path | None, data_sha: str) -> dict | None:
+    """What identifies the earlier encoder of --compare-run: path and SHA-256 of its encoder.pt / config.toml.
+    Its data must be the same file (SHA-256 in its run_info.json)."""
+    if run is None:
+        return None
+    first = json.loads((run / "run_info.json").read_text(encoding="utf-8"))
+    if first.get("data_sha256") != data_sha:
+        raise SystemExit(f"--compare-run: {run} was trained on another data file (SHA-256 differs)")
+    return {"path": str(run), "encoder_sha256": file_sha256(run / "encoder.pt"),
+            "config_sha256": file_sha256(run / "config.toml"), "data_sha256": first.get("data_sha256")}
+
+
 def peak_rss_mb() -> float | None:
     """Peak resident memory of THIS process so far (Linux ru_maxrss, Windows psutil peak_wset), or None."""
     try:
@@ -202,6 +232,7 @@ def main() -> None:
             "data_sha256": data_sha, "code_state": code_state(),
             "code_state_note": "tracked_changes_sha256 covers changes to files git tracks; NEW untracked files "
                                "(even code) are only listed in status_lines, not hashed"}
+    info["compare_run"] = compare_lock(Path(args.compare_run) if args.compare_run else None, data_sha)
     started = (run_dir / "checkpoint.pt").exists() or (run_dir / "encoder.pt").exists()
     if args.resume:
         # every check BEFORE anything is written: the interrupted run's records are never overwritten
@@ -217,13 +248,16 @@ def main() -> None:
             raise SystemExit("--resume: the code differs from the interrupted run's (commit or uncommitted changes to "
                              f"tracked files): before {before.get('commit')} / {before.get('tracked_changes_sha256')}, "
                              f"now {now['commit']} / {now['tracked_changes_sha256']}")
+        if first.get("compare_run") != info["compare_run"]:
+            raise SystemExit("--resume: --compare-run differs from the interrupted run's (it must be the same earlier "
+                             f"encoder, same files): before {first.get('compare_run')}, now {info['compare_run']}")
         number = len(list(run_dir.glob("run_info_resume_*.json"))) + 1
         (run_dir / f"run_info_resume_{number}.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     else:
         if started:
             raise SystemExit(f"{run_dir} holds an interrupted run; use --resume or another --run-dir")
-        (run_dir / "config.toml").write_text(toml_text, encoding="utf-8")
-        (run_dir / "run_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+        atomic_write_text(run_dir / "config.toml", toml_text)
+        atomic_write_text(run_dir / "run_info.json", json.dumps(info, indent=2))
     previous = load_previous(Path(args.compare_run), config, device) if args.compare_run else None
 
     start = time.time()
@@ -254,8 +288,12 @@ def main() -> None:
         model, history = HE.train_encoder(train_ex, val_ex, config, device, log=lambda m: print(m, flush=True),
                                           checkpoint_path=run_dir / "checkpoint.pt", resume=args.resume)
         pd.DataFrame(history.pop("history")).to_csv(run_dir / "history.csv", index=False)
-        (run_dir / "training.json").write_text(json.dumps(history, indent=2, default=float), encoding="utf-8")
-        torch.save(model.state_dict(), run_dir / "encoder.pt")      # written LAST: marks the training as finished
+        memory["seconds_training"] = time.time() - start - stats["seconds_to_build"]
+        if device.type == "cuda":
+            memory["cuda_peak_mb_training"] = torch.cuda.max_memory_allocated() / 2**20
+            torch.cuda.reset_peak_memory_stats()
+        atomic_write_text(run_dir / "training.json", json.dumps(history, indent=2, default=float))
+        atomic_torch_save(model.state_dict(), run_dir / "encoder.pt")   # written LAST, atomically: training finished
         del train_ex
         gc.collect()                                                # training examples are not needed any more
     else:                                                           # ---- training finished earlier: evaluation only
@@ -266,6 +304,7 @@ def main() -> None:
         model.load_state_dict(torch.load(run_dir / "encoder.pt", map_location="cpu", weights_only=True))
         model.eval()
     memory["rss_mb_before_evaluation"] = _rss_mb()
+    evaluation_start = time.time()
 
     # ---- phase 2: evaluation (validation series used for early stopping)
     rows = evaluate_all(val_ex, model, config, device, previous)
@@ -291,6 +330,9 @@ def main() -> None:
         pd.DataFrame([{k: v for k, v in r.items() if k != "added_keys"} for r in holdout_rows]).to_csv(
             run_dir / "evaluation_holdout.csv", index=False)
     memory["peak_rss_mb_end"] = peak_rss_mb()
+    memory["seconds_evaluation"] = time.time() - evaluation_start
+    if device.type == "cuda":
+        memory["cuda_peak_mb_evaluation"] = torch.cuda.max_memory_allocated() / 2**20
     stats["memory"] = memory
     stats_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
 
@@ -304,7 +346,7 @@ def main() -> None:
     summary = {"training": history, "compare_run": args.compare_run, "results": summarise(rows),
                "results_holdout_series": summarise(holdout_rows) if holdout_rows else None, "paired": paired,
                "memory": memory, "seconds_total_this_process": time.time() - start}
-    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
+    atomic_write_text(run_dir / "summary.json", json.dumps(summary, indent=2, default=float))   # LAST: finished
     for key, value in summary["results"].items():
         print(f"{key:<45} recovery {value['recovery_expected']:.3f} (realised {value['recovery_realised']:.3f}) "
               f"coverage {value['coverage']:.3f} neutral added {value['neutral_added']}", flush=True)
