@@ -163,7 +163,8 @@ def evaluate_all(examples, model, config, device, previous=None) -> list[dict]:
     return rows
 
 
-LATER_KEYS = [("encoder_training", "holdout_val_series")]     # added in 7d05eae (after the first encoder run)
+LATER_KEYS = [("encoder_training", "holdout_val_series")]
+COMPARE_IGNORED_ENCODER_KEYS = ("max_epochs", "patience")     # added in 7d05eae (after the first encoder run)
 
 
 def load_previous(run: Path, config, device):
@@ -187,9 +188,16 @@ def load_previous(run: Path, config, device):
         d["run"] = {k: v for k, v in d["run"].items() if k != "name"}
         d["data"] = {k: v for k, v in d["data"].items() if k != "edges_path"}
         d["eigensolver"] = {k: v for k, v in d["eigensolver"].items() if k != "dense_fallback_max_nodes"}
+        # training LENGTH only (the earlier encoder is already trained; --smoke shortens this run): reported, not
+        # required equal
+        d["encoder"] = {k: v for k, v in d["encoder"].items() if k not in COMPARE_IGNORED_ENCODER_KEYS}
     if a != b:
         diff = sorted(f"{s}.{k}" for s in b for k in set(a.get(s, {})) | set(b[s]) if a.get(s, {}).get(k) != b[s].get(k))
         raise SystemExit(f"--compare-run: {run} differs in more than the features: {diff}")
+    length = {k: (getattr(prev.encoder, k), getattr(config.encoder, k)) for k in COMPARE_IGNORED_ENCODER_KEYS
+              if getattr(prev.encoder, k) != getattr(config.encoder, k)}
+    if length:
+        print(f"[compare-run] training length differs (allowed; earlier, this run): {length}", flush=True)
     state = torch.load(run / "encoder.pt", map_location="cpu", weights_only=True)
     dim = state[next(k for k in state if k.endswith("weight"))].shape[1]
     model = build_autoencoder(dim, prev).to(device)

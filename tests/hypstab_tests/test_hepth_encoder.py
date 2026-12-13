@@ -272,9 +272,11 @@ def test_script_resumes_at_the_evaluation_and_compares_runs(tmp_path):
     old_config.write_text("\n".join(l for l in old_config.read_text().splitlines()
                                      if not l.startswith("holdout_val_series")) + "\n")
     cn = _run_script(common + ["--run-dir", str(tmp_path / "b"), "--set",
-                               "features.mode='laplacian_degree_centre_cn_sparse'", "--compare-run", str(tmp_path / "a")])
+                               "features.mode='laplacian_degree_centre_cn_sparse'", "--compare-run", str(tmp_path / "a"),
+                               "--set", "encoder.max_epochs=1", "--set", "encoder.patience=1"])   # e.g. a --smoke run
     assert cn.returncode == 0, cn.stderr[-2000:]
     assert "encoder_training.holdout_val_series" in cn.stdout              # the fill is reported
+    assert "training length differs" in cn.stdout                         # allowed and reported
     import json
     summary = json.loads((tmp_path / "b" / "summary.json").read_text())
     assert "encoder_minus_encoder_previous" in summary["paired"]["holdout"]
@@ -283,7 +285,8 @@ def test_script_resumes_at_the_evaluation_and_compares_runs(tmp_path):
     assert bad.returncode != 0 and "differs in more than the features" in (bad.stderr + bad.stdout)
     # --compare-run is locked for a resume of run b: absent, or another encoder file -> refused
     (tmp_path / "b" / "summary.json").unlink()
-    cn_args = common + ["--run-dir", str(tmp_path / "b"), "--set", "features.mode='laplacian_degree_centre_cn_sparse'"]
+    cn_args = common + ["--run-dir", str(tmp_path / "b"), "--set", "features.mode='laplacian_degree_centre_cn_sparse'",
+                        "--set", "encoder.max_epochs=1", "--set", "encoder.patience=1"]
     missing = _run_script(cn_args + ["--resume"])
     assert missing.returncode != 0 and "--compare-run differs" in (missing.stderr + missing.stdout)
     import shutil
