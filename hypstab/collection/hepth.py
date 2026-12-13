@@ -139,6 +139,8 @@ class EigensolverSection:
 
 
 COMMUNITY_RULES = ("fixed", "per_size_capped")
+HEPTH_FEATURE_MODES = ("laplacian_degree_centre_sparse",        # first encoder run (2026-12-12)
+                       "laplacian_degree_centre_cn_sparse")     # + common neighbours with the centre (2026-12-13)
 
 
 @dataclass(frozen=True)
@@ -242,8 +244,8 @@ class HepthConfig:
     def validate(self) -> None:
         for f in fields(self):
             getattr(self, f.name).validate()
-        if self.features.mode != "laplacian_degree_centre_sparse" or self.features.tag_count != 0:
-            raise ConfigError("features: mode laplacian_degree_centre_sparse, tag_count 0 (structure only, no text)")
+        if self.features.mode not in HEPTH_FEATURE_MODES or self.features.tag_count != 0:
+            raise ConfigError(f"features: mode one of {HEPTH_FEATURE_MODES}, tag_count 0 (structure only, no text)")
         if self.benchmark.level not in self.damage.levels or self.benchmark.attack not in self.damage.attacks:
             raise ConfigError("benchmark.level / attack must be among damage.levels / attacks")
         if any(level not in self.damage.levels for level in self.encoder_training.report_levels):

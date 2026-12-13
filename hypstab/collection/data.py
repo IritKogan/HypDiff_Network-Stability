@@ -227,6 +227,24 @@ def centre_distance_one_hot(visible_edges: np.ndarray, node_count: int, centre: 
     return np.eye(CENTRE_DISTANCE_COLUMNS)[distance]
 
 
+def centre_common_neighbours(visible_edges: np.ndarray, node_count: int, centre: int) -> np.ndarray:
+    """(n, 1) log(1 + number of VISIBLE neighbours each node shares with the centre) (HepTh pilot, students
+    2026-12-13: the encoder trailed Adamic-Adar; the shared-neighbour count is the signal Adamic-Adar uses). From the
+    visible graph only. The centre's own row is 0 (its count with itself would be its degree, a different
+    quantity). log1p scaling: counts reach the hundreds in large neighbourhoods [NO SOURCE]."""
+    from scipy.sparse import coo_matrix
+
+    if not 0 <= centre < node_count:
+        raise ValueError(f"centre {centre} outside 0 .. {node_count - 1}")
+    edges = np.asarray(visible_edges, dtype=np.int64).reshape(-1, 2)
+    a = coo_matrix((np.ones(2 * len(edges)), (np.r_[edges[:, 0], edges[:, 1]], np.r_[edges[:, 1], edges[:, 0]])),
+                   shape=(node_count, node_count)).tocsr()
+    a.data[:] = 1.0
+    counts = np.asarray((a[centre] @ a).todense()).ravel()
+    counts[centre] = 0.0
+    return np.log1p(counts).reshape(-1, 1)
+
+
 def node_features(visible_edges: np.ndarray, node_count: int, mode: str, pe_dim: int = 0,
                   node_tags: np.ndarray | None = None, tag_count: int = 0,
                   centre: int | None = None, eig_tol: float | None = None, dense_max_nodes: int | None = None,
@@ -245,15 +263,16 @@ def node_features(visible_edges: np.ndarray, node_count: int, mode: str, pe_dim:
     elif mode == "identity_degree":
         values = identity_degree_features(visible_edges, node_count)
     elif mode in ("laplacian_degree", "laplacian_degree_tags", "laplacian_degree_centre",
-                  "laplacian_degree_centre_sparse"):
-        if mode == "laplacian_degree_centre_sparse":
+                  "laplacian_degree_centre_sparse", "laplacian_degree_centre_cn_sparse"):
+        sparse_mode = mode in ("laplacian_degree_centre_sparse", "laplacian_degree_centre_cn_sparse")
+        if sparse_mode:
             # the same column as identity_degree_features(...)[:, -1:] without building the n x n identity block
             # (959 MB for a 7,928-node neighbourhood in the HepTh benchmark)
             degree = np.asarray(train_adjacency(visible_edges, node_count).sum(axis=1)).reshape(-1)
             degree_column = ((degree + 1.0) / node_count).reshape(-1, 1)
         else:
             degree_column = identity_degree_features(visible_edges, node_count)[:, -1:]
-        if mode == "laplacian_degree_centre_sparse":
+        if sparse_mode:
             if None in (eig_tol, dense_max_nodes, residual_max, block_guard, eig_max_iter, eig_seed,
                         dense_fallback_max_nodes):
                 raise ValueError("laplacian_degree_centre_sparse needs eig_tol, dense_max_nodes, residual_max, "
@@ -264,10 +283,12 @@ def node_features(visible_edges: np.ndarray, node_count: int, mode: str, pe_dim:
         else:
             vectors = padded_laplacian_eigenvectors(visible_edges, node_count, pe_dim)
         parts = [vectors, degree_column]
-        if mode in ("laplacian_degree_centre", "laplacian_degree_centre_sparse"):
+        if mode in ("laplacian_degree_centre", "laplacian_degree_centre_sparse", "laplacian_degree_centre_cn_sparse"):
             if centre is None:
                 raise ValueError("laplacian_degree_centre needs the ego centre's local index")
             parts.append(centre_distance_one_hot(visible_edges, node_count, centre))
+        if mode == "laplacian_degree_centre_cn_sparse":
+            parts.append(centre_common_neighbours(visible_edges, node_count, centre))
         if mode == "laplacian_degree_tags":
             if node_tags is None or len(node_tags) != node_count:
                 raise ValueError("laplacian_degree_tags needs one node tag per node")

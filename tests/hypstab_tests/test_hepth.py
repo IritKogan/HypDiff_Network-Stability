@@ -449,3 +449,21 @@ def test_dense_fallback_when_the_residual_is_too_large():
     assert D.EIGENSOLVER_COUNTS["dense_fallback"] == before["dense_fallback"] + 1  # counted, not silent
     with pytest.raises(EigensolverError):                                            # above the bound: stop
         sparse_laplacian_eigenvectors(e, 300, 4, 1e-10, 0, 1e-30, 4, 5000, 0, dense_fallback_max_nodes=299)
+
+
+def test_centre_common_neighbours_feature():
+    from hypstab.collection.data import centre_common_neighbours
+    # centre 0 - 1, 0 - 2; 1 - 3, 2 - 3, 1 - 4: node 3 shares {1, 2} with the centre, node 4 shares {1}
+    e = np.array([[0, 1], [0, 2], [1, 3], [2, 3], [1, 4], [0, 1]])          # duplicate edge counts once
+    col = centre_common_neighbours(e, 6, 0).ravel()
+    assert np.allclose(col, np.log1p([0, 0, 0, 2, 1, 0]))                     # centre row 0; isolated node 5: 0
+    feats = node_features(e, 6, "laplacian_degree_centre_cn_sparse", 2, centre=0, **EIG)
+    base = node_features(e, 6, "laplacian_degree_centre_sparse", 2, centre=0, **EIG)
+    assert torch.equal(feats[:, :-1], base) and torch.allclose(feats[:, -1], torch.tensor(col, dtype=torch.float32))
+
+
+def test_common_neighbour_column_ignores_hidden_edges():
+    """Built from the visible edges passed in: adding a hidden (not passed) edge cannot change it."""
+    from hypstab.collection.data import centre_common_neighbours
+    visible = np.array([[0, 1], [1, 2]])
+    assert centre_common_neighbours(visible, 3, 0).ravel().tolist() == [0.0, 0.0, float(np.log1p(1))]

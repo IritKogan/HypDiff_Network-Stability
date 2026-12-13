@@ -39,7 +39,8 @@ from hypstab.config import (
 # laplacian_degree_tags (Decision 16 item 2, option (c)): laplacian_degree + one-hot node tag (PROTEINS)
 FEATURE_MODES = ("identity", "identity_degree", "laplacian_degree", "laplacian_degree_tags",
                  "laplacian_degree_centre",    # centre: Cora ego collection (students 2026-12-09)
-                 "laplacian_degree_centre_sparse")   # same columns, sparse eigensolver (HepTh pilot 2026-12-11)
+                 "laplacian_degree_centre_sparse",   # same columns, sparse eigensolver (HepTh pilot 2026-12-11)
+                 "laplacian_degree_centre_cn_sparse")   # + log(1 + common neighbours with the centre) (2026-12-13)
 PE_AUGMENTS = ("none", "sign", "rotation")              # training-only augmentation of the eigenvector columns
 ARCHITECTURES = ("attention", "mlp", "gcn")             # students 2026-11-30 evening
 ADD_RULES = ("top_m",)                                  # add exactly m = number of removed edges
