@@ -105,6 +105,8 @@ train_series_per_combination = 1        # series per attack per window; each ser
                                          # (nested, balanced: 2 attacks x 3 levels) [second chat]
 max_centres_per_damage = 100             # centres drawn uniformly per damage (memory / time) [NO SOURCE]
 val_series = 2                           # validation damages per window and attack [students 2026-12-11]
+holdout_val_series = 2                   # series 2-3: evaluated after training, never for early stopping [second chat
+                                         # 2026-12-13: check for over-fitting to the selection damages]
 val_max_centres_per_damage = 100         # [NO SOURCE] (300 would hold ~4 GB of neighbourhood arrays)
 report_levels = [0.1, 0.2, 0.3]
 primary_level = 0.3                      # early stopping on the 30 % validation recovery [students]

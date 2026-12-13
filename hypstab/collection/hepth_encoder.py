@@ -64,7 +64,7 @@ def _choose_centres(centres: np.ndarray, cap: int, seed: list[int]) -> np.ndarra
 
 
 def build_examples(cit: H.Citations, split: H.TimeSplit, config, group: str, limit_windows: int | None = None,
-                   centre_cap: int | None = None) -> tuple[list[Example], dict]:
+                   centre_cap: int | None = None, holdout: bool = False) -> tuple[list[Example], dict]:
     """Examples of one group (train / validation) with features; leakage checks on every example.
 
     train: windows starting before encoder_training.train_first_year are left out as EXAMPLES (listed in the stats;
@@ -74,7 +74,10 @@ def build_examples(cit: H.Citations, split: H.TimeSplit, config, group: str, lim
     At most max_centres_per_damage (val_max_centres_per_damage) centres per damage, drawn uniformly: results are on
     the SAMPLED centres (eligible and sampled counts are recorded per damage).
     limit_windows (smoke runs) keeps the LAST windows of the group; window indices and seeds are those of the full
-    run."""
+    run. holdout=True (validation only): series val_series .. val_series + holdout_val_series - 1, never used for
+    early stopping (a check of the chosen encoder on damages it was not selected on)."""
+    if holdout and group != "validation":
+        raise ValueError("holdout examples exist only for the validation group")
     et = config.encoder_training
     f, months = config.features, config.window.months
     examples: list[Example] = []
@@ -102,7 +105,9 @@ def build_examples(cit: H.Citations, split: H.TimeSplit, config, group: str, lim
                     for series in range(et.train_series_per_combination) for level in config.damage.levels]
             cap = et.max_centres_per_damage
         else:
-            plan = [(a, s, lv) for a in config.damage.attacks for s in range(et.val_series) for lv in et.report_levels]
+            series_range = (range(et.val_series, et.val_series + et.holdout_val_series) if holdout
+                            else range(et.val_series))
+            plan = [(a, s, lv) for a in config.damage.attacks for s in series_range for lv in et.report_levels]
             cap = et.val_max_centres_per_damage
         cap = cap if centre_cap is None else min(cap, centre_cap)
         orders = {}

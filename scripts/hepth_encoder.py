@@ -8,7 +8,8 @@ Usage (from the repository root):
 
 Never reads a test window. Saves in the run directory: config.toml, run_info.json, examples.json (counts, coverage,
 examples without a covered positive), history.csv (per epoch: train loss, 30 % validation recovery, mean AUC inside
-centres), encoder.pt (best epoch), evaluation.csv (one row per validation example and method: m, covered, k,
+centres), encoder.pt (best epoch), evaluation_holdout.csv (the same on validation series never used for early stopping: holdout_val_series),
+evaluation.csv (one row per validation example and method: m, covered, k,
 expected hits, realised hits, neutral pairs added, AUC), repairs.npz (the pairs every realised repair added),
 pe.csv (per removed citation; never-removed citations are absent = "not measured"), summary.json (per method /
 attack / level: pooled recovery over all removed citations, per-window recovery, coverage, neutral pairs added).
@@ -43,6 +44,26 @@ def apply_overrides(raw: dict, items: list[str]) -> dict:
         section, name = key.split(".", 1)
         raw.setdefault(section, {})[name] = tomllib.loads(f"v = {value}")["v"]
     return raw
+
+
+def code_state() -> dict:
+    """Commit, the porcelain status lines and the SHA-256 of `git diff HEAD` (changes to TRACKED files), so a run
+    records exactly which code ran; untracked files (e.g. the data file) are listed but do not change the hash."""
+    import hashlib
+    import subprocess
+
+    def git(*a):
+        try:
+            return subprocess.run(["git", *a], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30,
+                                  check=True).stdout
+        except Exception:
+            return None
+    diff = git("diff", "HEAD")
+    status = git("status", "--porcelain")
+    return {"commit": (git("rev-parse", "HEAD") or "").strip() or None,
+            "status_lines": None if status is None else status.splitlines(),
+            "tracked_changes_sha256": None if diff is None else hashlib.sha256(diff.encode()).hexdigest(),
+            "tracked_changes": bool(diff.strip()) if diff is not None else None}
 
 
 def _rss_mb() -> float | None:
@@ -107,7 +128,7 @@ def main() -> None:
     device = resolve_device(config.run.device)
     info = {"git": git_info(), "versions": library_versions(), "device": str(device), "smoke": args.smoke,
             "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None, "argv": sys.argv,
-            "data_sha256": data_sha}
+            "data_sha256": data_sha, "code_state": code_state()}
     if args.resume:
         # every check BEFORE anything is written: the interrupted run's records are never overwritten
         if not (run_dir / "checkpoint.pt").exists():
@@ -117,6 +138,11 @@ def main() -> None:
         first = json.loads((run_dir / "run_info.json").read_text(encoding="utf-8"))
         if first.get("data_sha256") != data_sha:
             raise SystemExit("--resume: the data file differs from the interrupted run's (SHA-256)")
+        before, now = first.get("code_state") or {}, info["code_state"]
+        if (before.get("commit"), before.get("tracked_changes_sha256")) != (now["commit"], now["tracked_changes_sha256"]):
+            raise SystemExit("--resume: the code differs from the interrupted run's (commit or uncommitted changes to "
+                             f"tracked files): before {before.get('commit')} / {before.get('tracked_changes_sha256')}, "
+                             f"now {now['commit']} / {now['tracked_changes_sha256']}")
         number = len(list(run_dir.glob("run_info_resume_*.json"))) + 1
         (run_dir / f"run_info_resume_{number}.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     else:
@@ -153,17 +179,35 @@ def main() -> None:
     for kind in ("adamic_adar", "common_neighbours"):
         rows += HE.evaluate(val_ex, [HE.adamic_adar(e.ex, kind) for e in val_ex], et.tie_seed, kind)
     rows += HE.evaluate(val_ex, [np.zeros(len(e.ex.candidates)) for e in val_ex], et.tie_seed, "random")
+    holdout_rows = []
+    if et.holdout_val_series > 0:
+        hold_ex, hold_stats = HE.build_examples(cit, split, config, "validation", holdout=True, **limits_val)
+        stats["holdout"] = hold_stats
+        (run_dir / "examples.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        holdout_rows = HE.evaluate(hold_ex, HE.model_scores(model, hold_ex, config, device, et.batch_max_nodes),
+                                   et.tie_seed, "encoder")
+        for kind in ("adamic_adar", "common_neighbours"):
+            holdout_rows += HE.evaluate(hold_ex, [HE.adamic_adar(e.ex, kind) for e in hold_ex], et.tie_seed, kind)
+        holdout_rows += HE.evaluate(hold_ex, [np.zeros(len(e.ex.candidates)) for e in hold_ex], et.tie_seed, "random")
+        pd.DataFrame([{k: v for k, v in r.items() if k != "added_keys"} for r in holdout_rows]).to_csv(
+            run_dir / "evaluation_holdout.csv", index=False)
     np.savez_compressed(run_dir / "repairs.npz", **{f"{i}": np.array(r["added_keys"], dtype=np.int64)
                                                     for i, r in enumerate(rows)})
     examples_per_method = val_ex * 4
     pd.DataFrame(HE.pe_table(rows, examples_per_method)).to_csv(run_dir / "pe.csv", index=False)
     pd.DataFrame([{k: v for k, v in r.items() if k != "added_keys"} for r in rows]).to_csv(
         run_dir / "evaluation.csv", index=False)
-    summary = {"training": history, "results": summarise(rows), "seconds_total": time.time() - start}
+    summary = {"training": history, "results": summarise(rows),
+               "results_holdout_series": summarise(holdout_rows) if holdout_rows else None,
+               "seconds_total": time.time() - start}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
     for key, value in summary["results"].items():
         print(f"{key:<45} recovery {value['recovery_expected']:.3f} (realised {value['recovery_realised']:.3f}) "
               f"coverage {value['coverage']:.3f} neutral added {value['neutral_added']}", flush=True)
+    for key, value in (summary["results_holdout_series"] or {}).items():
+        if key.endswith("|0.3"):
+            print(f"HOLDOUT {key:<37} recovery {value['recovery_expected']:.3f} coverage {value['coverage']:.3f}",
+                  flush=True)
     print(f"done -> {run_dir}", flush=True)
 
 

@@ -34,7 +34,7 @@ def small_config(**encoder):
     raw = tomllib.loads(CONFIG.read_text(encoding="utf-8"))
     raw["encoder"].update({"max_epochs": 2, "patience": 2, "dim": 16, **encoder})
     raw["encoder_training"].update({"train_series_per_combination": 1, "max_centres_per_damage": 6, "val_series": 1,
-                                    "val_max_centres_per_damage": 6, "batch_max_nodes": 400,
+                                    "holdout_val_series": 1, "val_max_centres_per_damage": 6, "batch_max_nodes": 400,
                                     "train_first_year": 1995})
     raw["split"].update({"train_share": 0.6, "validation_share": 0.2})
     raw["features"]["pe_dim"] = 2
@@ -201,3 +201,13 @@ def test_resume_on_cuda(setup, tmp_path):
     # CUDA kernels are not bit-reproducible (project notes): compare losses closely, not exactly
     assert np.allclose([h["train_loss"] for h in h_straight["history"]],
                        [h["train_loss"] for h in h_resumed["history"]], rtol=1e-3)
+
+
+def test_holdout_series_are_new_damages(setup):
+    cit, config, split, train, val, *_ = setup
+    hold, stats = HE.build_examples(cit, split, config, "validation", holdout=True)
+    et = config.encoder_training
+    assert {e.series for e in val} == set(range(et.val_series))
+    assert {e.series for e in hold} == set(range(et.val_series, et.val_series + et.holdout_val_series))
+    with pytest.raises(ValueError):
+        HE.build_examples(cit, split, config, "train", holdout=True)

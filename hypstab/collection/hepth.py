@@ -177,6 +177,7 @@ class EncoderTrainingSection:
     train_series_per_combination: int       # damages per training window = attacks x levels x this (balanced)
     max_centres_per_damage: int
     val_series: int
+    holdout_val_series: int                 # further validation series, NEVER used for early stopping: checked after
     val_max_centres_per_damage: int
     report_levels: tuple[float, ...]
     primary_level: float
@@ -185,6 +186,8 @@ class EncoderTrainingSection:
     tie_seed: int
 
     def validate(self) -> None:
+        if self.holdout_val_series < 0:
+            raise ConfigError("encoder_training.holdout_val_series must be >= 0")
         if min(self.train_series_per_combination, self.max_centres_per_damage, self.val_series,
                self.val_max_centres_per_damage, self.batch_max_nodes) < 1 or self.example_seed < 0 or self.tie_seed < 0:
             raise ConfigError("encoder_training: counts >= 1, seeds >= 0")
