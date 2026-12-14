@@ -538,22 +538,57 @@ def diffusion_loss(denoiser, model, examples, idx, parts, cfg, base, schedule, t
     return F.mse_loss(denoiser(x_t, lat.c0, t_norm, adj), lat.x0)
 
 
+NODE_SETS = ("all", "centre", "candidates")
+
+
+def node_sets(examples, idx, offsets: np.ndarray) -> dict[str, np.ndarray]:
+    """Batch row indices of every node, of each example's CENTRE and of its CANDIDATE nodes (the other end of every
+    candidate pair)."""
+    centre, cand = [], []
+    for j, i in enumerate(idx):
+        ex = examples[i].ex
+        centre.append(offsets[j] + ex.centre_local)
+        c = ex.candidates.astype(np.int64)
+        if len(c):
+            cand.append(offsets[j] + np.unique(np.where(c[:, 0] == ex.centre_local, c[:, 1], c[:, 0])))
+    return {"all": np.arange(int(offsets[-1])), "centre": np.asarray(centre, dtype=np.int64),
+            "candidates": np.concatenate(cand) if cand else np.zeros(0, dtype=np.int64)}
+
+
 @torch.no_grad()
-def validation_loss(denoiser, model, examples, parts, cfg, base, schedule, device) -> float:
-    """x0 MSE on the validation examples with FIXED t and noise (the same every epoch)."""
+def validation_metrics(denoiser, model, examples, parts, cfg, base, schedule, device) -> dict[str, float]:
+    """On the validation examples with FIXED t and noise (the same every epoch), per node set (all nodes, centres,
+    candidate nodes), every value = sum of squares / number of coordinates of that set (the SAME weighting):
+      val_loss_<set>           x0 MSE of the network: (f(x_t, c0, t) - x0)^2
+      val_identity_<set>       x0 MSE of returning the condition: (c0 - x0)^2 (no network; reference line)
+      val_correction_<set>     mean square of what the network adds to the condition: (f - c0)^2
+    val_loss_all is the early-stopping criterion."""
     denoiser.eval()
     t_rng = np.random.default_rng([cfg.denoiser.seed, VAL_STREAM])
     generator = torch.Generator().manual_seed(int(np.random.SeedSequence([cfg.denoiser.seed, VAL_STREAM])
                                                   .generate_state(1)[0]))
-    total, values = 0.0, 0
+    sums = {f"{k}_{s}": 0.0 for k in ("val_loss", "val_identity", "val_correction") for s in NODE_SETS}
+    counts = dict.fromkeys(NODE_SETS, 0)
     for idx in HE.batches(examples, np.arange(len(examples)), cfg.denoiser.batch_max_nodes):
         lat = batch_latents(model, examples, idx, parts, base, device, with_target=True)
         t = t_rng.integers(0, schedule.timesteps, size=len(idx))
         x_t, t_norm = noisy(lat, t, schedule, generator, cfg.diffusion.angular_noise)
         adj = visible_block_adjacency(examples, idx, lat.offsets, device)
-        total += float(((denoiser(x_t, lat.c0, t_norm, adj) - lat.x0) ** 2).sum())
-        values += lat.x0.numel()
-    return total / max(values, 1)
+        pred = denoiser(x_t, lat.c0, t_norm, adj)
+        per = {"val_loss": (pred - lat.x0) ** 2, "val_identity": (lat.c0 - lat.x0) ** 2,
+               "val_correction": (pred - lat.c0) ** 2}
+        for name, rows in node_sets(examples, idx, lat.offsets).items():
+            r = torch.as_tensor(rows, dtype=torch.long, device=pred.device)
+            for k, v in per.items():
+                sums[f"{k}_{name}"] += float(v[r].sum())
+            counts[name] += len(rows) * pred.shape[1]
+    return {k: v / counts[k.rsplit("_", 1)[1]] if counts[k.rsplit("_", 1)[1]] else float("nan")
+            for k, v in sums.items()}
+
+
+def validation_loss(denoiser, model, examples, parts, cfg, base, schedule, device) -> float:
+    """x0 MSE over all nodes (the early-stopping criterion)."""
+    return validation_metrics(denoiser, model, examples, parts, cfg, base, schedule, device)["val_loss_all"]
 
 
 def _save_atomic(obj, path: Path) -> None:
@@ -607,10 +642,14 @@ def train_denoiser(model, train_ex, train_parts, val_ex, val_parts, rule: str, c
                 torch.nn.utils.clip_grad_norm_(denoiser.parameters(), d.grad_clip_norm)
             optimizer.step()
             losses.append(float(loss.detach()))
-        val = validation_loss(denoiser, model, val_ex, val_parts, cfg, base, schedule, device)
-        history.append({"epoch": epoch, "train_loss": float(np.mean(losses)), "val_loss": val,
+        metrics = validation_metrics(denoiser, model, val_ex, val_parts, cfg, base, schedule, device)
+        val = metrics["val_loss_all"]
+        history.append({"epoch": epoch, "train_loss": float(np.mean(losses)), "val_loss": val, **metrics,
                         "seconds": time.time() - started})
-        log(f"[denoiser {rule}] epoch {epoch} train {history[-1]['train_loss']:.5f} val {val:.5f} "
+        log(f"[denoiser {rule}] epoch {epoch} train {history[-1]['train_loss']:.5f} | val all {val:.5f} "
+            f"(condition {metrics['val_identity_all']:.5f}) centre {metrics['val_loss_centre']:.5f} "
+            f"({metrics['val_identity_centre']:.5f}) candidates {metrics['val_loss_candidates']:.5f} "
+            f"({metrics['val_identity_candidates']:.5f}) | correction {metrics['val_correction_all']:.2e} "
             f"({history[-1]['seconds']:.0f} s)")
         if val < best:
             best, best_epoch, best_state = val, epoch, copy.deepcopy(denoiser.state_dict())
@@ -644,8 +683,9 @@ def sample_seed(cfg: DiffusionPilotConfig, e: HE.Example) -> int:
 def sample_scores(denoiser, model, examples, parts, cfg: DiffusionPilotConfig, base: H.HepthConfig, t_star: int,
                   clip: bool, device, log=print, label: str = "") -> tuple[list[np.ndarray], list[dict]]:
     """Fermi-Dirac logits of every example's candidates after the reverse chain from the condition at t_star
-    (denoiser None = the noise-only twin: x0_hat = x_t / a_t). Also per example: max |x0_hat| and the share of
-    clipped coordinates."""
+    (denoiser None = the noise-only twin: x0_hat = x_t / a_t). Also per example: max |x0_hat|, the share of
+    clipped coordinates and correction_ms_<set> = mean (x0_hat_final - c0)^2 over all nodes / the centre / the
+    candidate nodes (what the chain changed in the condition)."""
     schedule = schedule_of(cfg, base.geometry.curvature)
     schedule.check_t_star(t_star)
     out: list[np.ndarray | None] = [None] * len(examples)
@@ -681,9 +721,15 @@ def sample_scores(denoiser, model, examples, parts, cfg: DiffusionPilotConfig, b
             out[i] = model.edge_logits(points, pairs).cpu().numpy().astype(np.float64) if len(pairs) \
                 else np.zeros(0)
             sl = slice(lat.offsets[j], lat.offsets[j + 1])
+            corr = (x0_hat[sl] - lat.c0[sl]) ** 2
+            ex = examples[i].ex
+            sets = node_sets(examples, [i], np.array([0, sl.stop - sl.start]))
             info[i] = {"max_abs_x0_hat_final": float(raw[sl].abs().max()),
                        "clipped_share_final": float((raw[sl].abs() > 1).float().mean()),
-                       "degenerate_std": lat.degenerate[j]}
+                       "degenerate_std": lat.degenerate[j],
+                       **{f"correction_ms_{name}": float(corr[torch.as_tensor(rows, dtype=torch.long,
+                                                                              device=corr.device)].mean())
+                          if len(rows) else float("nan") for name, rows in sets.items()}}
         if (b + 1) % 20 == 0 or b + 1 == len(groups):
             log(f"[sample {label}] batch {b + 1}/{len(groups)}, {time.time() - started:.0f} s")
     return out, info
@@ -832,3 +878,18 @@ def oracle_summary(rows: list[dict], examples_by_group: dict, size_edges: tuple[
                         "recovery_expected": sum(r["expected_hits"] for r in part) / max(m, 1),
                         "recovery_realised": sum(r["realised_hits"] for r in part) / max(m, 1)})
     return out
+
+
+def agreement(rows_a: list[dict], rows_b: list[dict]) -> dict:
+    """Two methods on the SAME examples: share with the same number of realised correct edges AND share with exactly
+    the same added edges (the realised repairs; second chat 2026-12-14: same count != same edges)."""
+    assert len(rows_a) == len(rows_b)
+    same_count = same_edges = 0
+    for a, b in zip(rows_a, rows_b):
+        assert (a["window"], a["attack"], a["series"], a["level"], a["centre"]) == \
+            (b["window"], b["attack"], b["series"], b["level"], b["centre"])
+        same_count += a["realised_hits"] == b["realised_hits"]
+        ka, kb = np.sort(np.asarray(a["added_keys"]).ravel()), np.sort(np.asarray(b["added_keys"]).ravel())
+        same_edges += ka.shape == kb.shape and bool(np.array_equal(ka, kb))
+    n = max(len(rows_a), 1)
+    return {"examples": len(rows_a), "same_correct_count": same_count / n, "same_added_edges": same_edges / n}

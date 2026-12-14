@@ -206,6 +206,9 @@ def test_sampling_is_paired_and_independent_of_batching(setup):
     clipped, cinfo = HD.sample_scores(den, model, val, parts, cfg, base, 5, True, "cpu", log=lambda m: None)
     assert all(len(s) == len(e.ex.candidates) for s, e in zip(clipped, val))
     assert all("max_abs_x0_hat_final" in i for i in info)
+    assert all(i["correction_ms_all"] > 0 for i in info)               # the network changed the condition
+    for kind in ("all", "centre", "candidates"):
+        assert all(f"correction_ms_{kind}" in i for i in info)
     twin, _ = HD.sample_scores(None, model, val, parts, cfg, base, 5, False, "cpu", log=lambda m: None)
     assert any(not np.allclose(x, y) for x, y in zip(a, twin))
 
@@ -315,8 +318,10 @@ def test_script_smoke_stops_on_failure_and_resumes(tmp_path):
     assert ok.returncode == 0, ok.stdout[-2000:] + ok.stderr[-3000:]
     assert "[selection]" in ok.stdout and "realised repair" in ok.stdout and "done ->" in ok.stdout
     assert "0 partitions loaded from the cache" in ok.stdout
+    assert "[agreement]" in ok.stdout and "(condition " in ok.stdout
     first_summary = json.loads((full / "summary.json").read_text())
     timed = first_summary["seconds_per_method"]
+    assert any(k.endswith("vs encoder") for k in first_summary["agreement_validation"])
     assert timed and all(v["seconds"] >= 0 and v["examples"] > 0 for v in timed.values())
     (full / "summary.json").unlink()                                         # stopped after the evaluation parts
     again = _run(SCRIPT, [x if x != str(tmp_path / "d") else str(full) for x in common] + ["--resume"])
@@ -332,6 +337,10 @@ def test_script_smoke_stops_on_failure_and_resumes(tmp_path):
     assert any(m.startswith("diffusion|") for m in methods) and any(m.startswith("noise_only|") for m in methods)
     per = ev.groupby("method").size()
     assert per.nunique() == 1                                               # every method on the same examples
+    hist = pd.read_csv(tmp_path / "history_fixed.csv")
+    for part in ("all", "centre", "candidates"):
+        assert {f"val_loss_{part}", f"val_identity_{part}", f"val_correction_{part}"} <= set(hist.columns)
+    assert (hist["val_loss"] == hist["val_loss_all"]).all()
     comm = pd.read_csv(tmp_path / "communities.csv")
     assert {"seed", "iterations", "converged", "empty_communities", "k", "distinct_points"} <= set(comm.columns)
     assert (comm["k"] <= comm["distinct_points"]).all()
@@ -379,3 +388,32 @@ def test_overall_cuda_peak_is_the_maximum_over_methods(tmp_path):
     assert mod.load_part(path) == ([{"x": 1}], {"seconds": 2.0, "examples": 1, "cuda_peak_mb": 5.0})
     torch.save([{"x": 1}], path)                                       # a part written by the earlier format
     assert mod.load_part(path) == ([{"x": 1}], None)
+
+
+def test_validation_metrics_identity_reference_and_correction(setup):
+    base, train, val, model = setup
+    cfg = pilot_config()
+    parts = parts_of(model, val, cfg, base)
+    schedule = HD.schedule_of(cfg)
+    den = HD.build_denoiser(base.encoder.dim, cfg)                          # residual, zero output layer: returns c0
+    m = HD.validation_metrics(den, model, val, parts, cfg, base, schedule, "cpu")
+    for part in HD.NODE_SETS:
+        assert m[f"val_loss_{part}"] == pytest.approx(m[f"val_identity_{part}"], rel=1e-6, abs=1e-12)
+        assert m[f"val_correction_{part}"] == 0
+    assert m["val_identity_centre"] > 0
+    # identity reference = the same sum / count as computed directly from the latents
+    lat = HD.batch_latents(model, val, list(range(len(val))), parts, base, "cpu", with_target=True)
+    assert m["val_identity_all"] == pytest.approx(float(((lat.c0 - lat.x0) ** 2).mean()), rel=1e-5)
+    torch.nn.init.normal_(den.output.weight, std=0.1)
+    m2 = HD.validation_metrics(den, model, val, parts, cfg, base, schedule, "cpu")
+    assert m2["val_correction_all"] > 0 and m2["val_identity_all"] == pytest.approx(m["val_identity_all"])
+    assert HD.validation_loss(den, model, val, parts, cfg, base, schedule, "cpu") == m2["val_loss_all"]
+
+
+def test_agreement_distinguishes_count_from_edges():
+    base_row = {"window": 0, "attack": "random", "series": 0, "level": 0.3}
+    a = [{**base_row, "centre": 1, "realised_hits": 1, "added_keys": np.array([5, 7])},
+         {**base_row, "centre": 2, "realised_hits": 0, "added_keys": np.array([3])}]
+    b = [{**base_row, "centre": 1, "realised_hits": 1, "added_keys": np.array([7, 9])},     # same count, other edge
+         {**base_row, "centre": 2, "realised_hits": 0, "added_keys": np.array([3])}]
+    assert HD.agreement(a, b) == {"examples": 2, "same_correct_count": 1.0, "same_added_edges": 0.5}

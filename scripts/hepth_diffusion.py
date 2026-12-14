@@ -298,6 +298,23 @@ def main() -> None:
             for clip in cfg.sampling.clip_options:
                 for kind in ("diffusion", "noise_only"):
                     rows += diffusion_rows("validation", kind, rule, t_star, clip)
+    by_method = {}
+    for r in rows:
+        by_method.setdefault(r["method"], []).append(r)
+    agreements = {}                                 # realised repairs: same count vs exactly the same edges
+    for name in sorted(by_method):
+        if name.startswith(("diffusion|", "noise_only|")):
+            agreements[f"{name} vs encoder"] = HD.agreement(by_method[name], by_method["encoder"])
+    for rule in cfg.communities.rules:
+        for clip in cfg.sampling.clip_options:
+            for kind in ("diffusion", "noise_only"):
+                ts = cfg.sampling.t_stars
+                for a_, b_ in zip(ts, ts[1:]):
+                    na, nb = HD.setting_name(kind, rule, a_, clip), HD.setting_name(kind, rule, b_, clip)
+                    agreements[f"{na} vs {nb}"] = HD.agreement(by_method[na], by_method[nb])
+    for k, v in agreements.items():
+        log(f"[agreement] {k}: same number correct {v['same_correct_count']:.3f}, same added edges "
+            f"{v['same_added_edges']:.3f}")
     selected, selection = HD.select_setting(rows, "diffusion|", cfg.sampling.selection_level)
     _, rule, t_tag, clip_tag = selected.split("|")
     sel = (rule, int(t_tag[1:]), bool(int(clip_tag[4:])))
@@ -340,6 +357,7 @@ def main() -> None:
                "results": ES.summarise(rows), "results_holdout": ES.summarise(holdout_rows) if holdout_rows else None,
                "paired": paired, "memory": memory, "seconds": seconds,
                "seconds_per_method": method_seconds,
+               "agreement_validation": agreements,
                "note": "oracle_target decodes the encoding of the TARGET graph (uses the hidden edges): a diagnostic "
                        "reference, never a method"}
     ES.atomic_write_text(run_dir / "summary.json", json.dumps(summary, indent=2, default=float))
