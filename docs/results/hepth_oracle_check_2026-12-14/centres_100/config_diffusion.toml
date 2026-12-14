@@ -1,0 +1,43 @@
+[communities]
+rules = ["fixed", "per_size_capped"]
+fixed_k = 3
+per_size = 20
+cap = 20
+chunk_size = 1024
+max_iter = 300
+frechet_steps = 100
+frechet_tol = 1e-09
+seed = 20261215
+accepted_failures = []
+
+[diffusion]
+timesteps = 1000
+radial_delta = 0.4
+angular_noise = "folded"
+
+[denoiser]
+width = 256
+layers = 4
+output = "residual"
+learning_rate = 0.001
+max_epochs = 200
+patience = 20
+batch_max_nodes = 60000
+grad_clip_norm = 10.0
+seed = 20261219
+
+[examples]
+train_max_centres_per_damage = 30
+val_max_centres_per_damage = 30
+
+[sampling]
+t_stars = [100, 300, 600]
+clip_options = [false, true]
+noise_seed = 20261220
+selection_level = 0.3
+
+[oracle_check]
+groups = ["train", "validation", "holdout"]
+level = 0.3
+centres_per_damage = 100
+size_bins = [100, 500, 1000, 2500]

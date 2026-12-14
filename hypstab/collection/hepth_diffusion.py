@@ -32,8 +32,9 @@ COMMUNITY CACHE: a partition is stored under a key = SHA-256 of everything it de
 and eigensolver settings, community settings incl. max_iter / seed / chunk size, the example's identity AND the bytes
 of its nodes, visible edges and features) -> another example, another damage, another encoder or other K-means
 settings can never read it. A partition that did not converge or has an empty community is stored FLAGGED and is
-used only when communities.accept_failures = true; otherwise the run stops with the example's details
-(community_failure.json) and can be resumed after the check.
+used only when its cache key is listed in communities.accepted_failures (an explicit acceptance of THAT example,
+after checking it); otherwise the run stops AT ONCE (right after computing it, progress saved) with the example's
+details (community_failure.json) and can be resumed after the check. A new problematic example stops it again.
 """
 
 from __future__ import annotations
@@ -83,7 +84,8 @@ class PilotCommunitiesSection:
     frechet_steps: int
     frechet_tol: float
     seed: int
-    accept_failures: bool       # false: stop at a non-converged / empty-community partition (resume after the check)
+    accepted_failures: tuple[str, ...]   # cache keys of CHECKED problematic partitions that may be used; any other
+                                         # non-converged / empty-community partition stops the run
 
     def validate(self) -> None:
         if not self.rules or any(r not in H.COMMUNITY_RULES for r in self.rules) or len(set(self.rules)) != len(self.rules):
@@ -94,8 +96,8 @@ class PilotCommunitiesSection:
             raise ConfigError("communities: seed >= 0, frechet_tol > 0")
 
     def settings(self) -> dict:
-        """What a partition depends on (cache key); accept_failures changes no partition and is left out."""
-        return {k: v for k, v in config_to_dict(self).items() if k not in ("rules", "accept_failures")}
+        """What a partition depends on (cache key); accepted_failures changes no partition and is left out."""
+        return {k: v for k, v in config_to_dict(self).items() if k not in ("rules", "accepted_failures")}
 
 
 @dataclass(frozen=True)
@@ -157,12 +159,30 @@ class PilotSamplingSection:
 
 
 @dataclass(frozen=True)
+class OracleCheckSection:
+    """oracle_target check BEFORE any community / denoiser work (second chat 2026-12-14)."""
+    groups: tuple[str, ...]             # train / validation / holdout (never test)
+    level: float
+    centres_per_damage: int
+    size_bins: tuple[int, ...]          # neighbourhood-size bin edges (nodes), increasing
+
+    def validate(self) -> None:
+        if not self.groups or any(g not in ("train", "validation", "holdout") for g in self.groups):
+            raise ConfigError("oracle_check.groups: from train / validation / holdout")
+        if self.centres_per_damage < 1 or not 0 < self.level < 1:
+            raise ConfigError("oracle_check: centres_per_damage >= 1, level in (0, 1)")
+        if list(self.size_bins) != sorted(set(self.size_bins)) or not self.size_bins or self.size_bins[0] < 2:
+            raise ConfigError("oracle_check.size_bins: increasing, distinct, >= 2")
+
+
+@dataclass(frozen=True)
 class DiffusionPilotConfig:
     communities: PilotCommunitiesSection
     diffusion: PilotDiffusionSection
     denoiser: PilotDenoiserSection
     examples: PilotExamplesSection
     sampling: PilotSamplingSection
+    oracle_check: OracleCheckSection
 
     def validate(self) -> None:
         for f in fields(self):
@@ -178,6 +198,8 @@ class DiffusionPilotConfig:
         if self.examples.train_max_centres_per_damage > base.encoder_training.max_centres_per_damage or \
                 self.examples.val_max_centres_per_damage > base.encoder_training.val_max_centres_per_damage:
             raise ConfigError("examples: centres per damage cannot exceed the encoder run's")
+        if self.oracle_check.level not in base.damage.levels:
+            raise ConfigError("oracle_check.level must be one of damage.levels")
 
 
 def pilot_config_from_dict(raw: dict[str, Any]) -> DiffusionPilotConfig:
@@ -344,15 +366,37 @@ def describe(e: HE.Example) -> dict:
             "nodes": int(len(e.ex.nodes)), "candidates": int(len(e.ex.candidates))}
 
 
+def community_record(rule: str, e: HE.Example, p: Partition, key: str) -> dict:
+    return {"rule": rule, **describe(e), "k_rule": p.k_rule, "distinct_points": p.distinct_points, "k": p.k,
+            "seed": p.seed, "iterations": p.iterations, "converged": p.converged, "empty_communities": p.empty,
+            "smallest_community": int(p.sizes.min()), "largest_community": int(p.sizes.max()),
+            "seconds": p.seconds, "cache_key": key}
+
+
+def check_partition(rule: str, e: HE.Example, p: Partition, key: str, sec: PilotCommunitiesSection) -> bool:
+    """True if usable (a good partition, or a problematic one whose key is explicitly accepted); otherwise raises
+    CommunityFailure with the example's details."""
+    if p.ok or key in sec.accepted_failures:
+        return True
+    problem = "did not converge" if not p.converged else "empty community"
+    raise CommunityFailure({"problem": problem, "rule": rule, **describe(e), "k": p.k, "k_rule": p.k_rule,
+                            "distinct_points": p.distinct_points, "seed": p.seed, "iterations": p.iterations,
+                            "max_iter": sec.max_iter, "sizes": p.sizes.tolist(), "cache_key": key})
+
+
 def ensure_partitions(model, examples: list[HE.Example], rule: str, cfg: DiffusionPilotConfig, base: H.HepthConfig,
                       encoder_sha: str, cache: CommunityCache, device, log=print, save_every: int = 200,
                       records: list | None = None) -> list[Partition]:
-    """The partition of every example (cached ones are read back). Stops with CommunityFailure at a partition that
-    did not converge or has an empty community unless communities.accept_failures; the flagged partition is cached
-    first, so a resume after the check does not recompute it."""
+    """The partition of every example (cached ones are read back). A partition that did not converge or has an
+    empty community stops the run AT ONCE with CommunityFailure (cached ones are checked before anything is
+    computed; a new one right after it is computed, with the cache saved first, so a resume does not recompute it),
+    unless its cache key is listed in communities.accepted_failures."""
     sec = cfg.communities
-    out: list[Partition | None] = [None] * len(examples)
     keys = [cache_key(e, rule, sec, base, encoder_sha) for e in examples]
+    for i, k in enumerate(keys):                                  # cached problems first: nothing computed in vain
+        p = cache.get(k)
+        if p is not None:
+            check_partition(rule, examples[i], p, k, sec)
     todo = [i for i, k in enumerate(keys) if cache.get(k) is None]
     started, new = time.time(), 0
     for idx in HE.batches(examples, np.array(todo, dtype=np.int64), base.encoder_training.batch_max_nodes):
@@ -362,6 +406,9 @@ def ensure_partitions(model, examples: list[HE.Example], rule: str, cfg: Diffusi
                           base.geometry.curvature)
             cache.put(keys[i], p)
             new += 1
+            if not (p.ok or keys[i] in sec.accepted_failures):
+                cache.save()                                      # progress kept, then stop at once
+                check_partition(rule, examples[i], p, keys[i], sec)
             if new % save_every == 0:
                 cache.save()
                 log(f"[communities {rule}] {new}/{len(todo)} new partitions, {time.time() - started:.0f} s")
@@ -369,21 +416,13 @@ def ensure_partitions(model, examples: list[HE.Example], rule: str, cfg: Diffusi
     if todo:
         log(f"[communities {rule}] {len(todo)} new, {len(examples) - len(todo)} from the cache, "
             f"{time.time() - started:.0f} s")
+    out = []
     for i, k in enumerate(keys):
         p = cache.get(k)
+        check_partition(rule, examples[i], p, k, sec)
         if records is not None:
-            records.append({"rule": rule, **describe(examples[i]), "k_rule": p.k_rule,
-                            "distinct_points": p.distinct_points, "k": p.k, "seed": p.seed,
-                            "iterations": p.iterations, "converged": p.converged, "empty_communities": p.empty,
-                            "smallest_community": int(p.sizes.min()), "largest_community": int(p.sizes.max()),
-                            "seconds": p.seconds, "cache_key": k})
-        if not p.ok and not sec.accept_failures:
-            problem = "did not converge" if not p.converged else "empty community"
-            raise CommunityFailure({"problem": problem, "rule": rule, **describe(examples[i]), "k": p.k,
-                                    "k_rule": p.k_rule, "distinct_points": p.distinct_points, "seed": p.seed,
-                                    "iterations": p.iterations, "max_iter": sec.max_iter,
-                                    "sizes": p.sizes.tolist(), "cache_key": k})
-        out[i] = p
+            records.append({**community_record(rule, examples[i], p, k), "accepted_failure": not p.ok})
+        out.append(p)
     return out
 
 
@@ -668,24 +707,36 @@ def oracle_scores(model, examples, base: H.HepthConfig, device, max_nodes: int) 
 
 @torch.no_grad()
 def start_gap(model, examples, parts, rule: str, cfg: DiffusionPilotConfig, base: H.HepthConfig, device) -> list[dict]:
-    """Per example: d = mean (c0 - x0)^2 (condition vs target latent) and, per t*, the start gap
-    a_{t*}^2 d / s_{t*}^2 = squared offset between where sampling starts and where training puts x_{t*}, in units of
-    the noise variance (<< 1: the start is inside the training distribution). Also max |c0| and the share of
-    condition coordinates beyond 1 (what clip would cut). Uses the hidden edges: diagnostic only."""
+    """Per example, d = mean (c0 - x0)^2 (condition vs target latent) over three node sets: the CENTRE alone, the
+    CANDIDATE nodes (the other end of every candidate pair) and ALL nodes of the neighbourhood (the removed citations
+    touch the centre, so a mean over a large neighbourhood can hide the change there; second chat 2026-12-14).
+    Per t*: start gap a_{t*}^2 d / s_{t*}^2 for each set = squared offset between where sampling starts and where
+    training puts x_{t*}, in units of the noise variance. A small value is necessary, not sufficient, for the start to
+    look like training data. Also max |c0| and the share of condition coordinates beyond 1 (what clip would cut).
+    Uses the hidden edges: diagnostic only."""
     schedule = schedule_of(cfg, base.geometry.curvature)
     rows = []
     for idx in HE.batches(examples, np.arange(len(examples)), cfg.denoiser.batch_max_nodes):
         lat = batch_latents(model, examples, idx, parts, base, device, with_target=True)
         for j, i in enumerate(idx):
             sl = slice(lat.offsets[j], lat.offsets[j + 1])
-            d = float(((lat.c0[sl] - lat.x0[sl]) ** 2).mean())
-            row = {"rule": rule, **describe(examples[i]), "covered": int((examples[i].ex.label == 1).sum()),
-                   "mean_sq_condition_minus_target": d, "max_abs_c0": float(lat.c0[sl].abs().max()),
+            ex = examples[i].ex
+            sq = ((lat.c0[sl] - lat.x0[sl]) ** 2).mean(dim=1)                # per node
+            cand = ex.candidates.astype(np.int64)
+            other = np.unique(np.where(cand[:, 0] == ex.centre_local, cand[:, 1], cand[:, 0])) if len(cand) \
+                else np.zeros(0, dtype=np.int64)
+            sets = {"centre": sq[[ex.centre_local]], "candidates": sq[torch.as_tensor(other, dtype=torch.long)],
+                    "all": sq}
+            row = {"rule": rule, **describe(examples[i]), "covered": int((ex.label == 1).sum()),
+                   "max_abs_c0": float(lat.c0[sl].abs().max()),
                    "share_abs_c0_above_1": float((lat.c0[sl].abs() > 1).float().mean()),
                    "degenerate_std": lat.degenerate[j]}
-            for ts in cfg.sampling.t_stars:
-                row[f"start_gap_t{ts}"] = float(schedule.signal[ts] ** 2 * d / schedule.noise[ts] ** 2) \
-                    if schedule.noise[ts] > 0 else float("inf")
+            for name, values in sets.items():
+                d = float(values.mean()) if values.numel() else float("nan")
+                row[f"mean_sq_condition_minus_target_{name}"] = d
+                for ts in cfg.sampling.t_stars:
+                    row[f"start_gap_{name}_t{ts}"] = float(schedule.signal[ts] ** 2 * d / schedule.noise[ts] ** 2) \
+                        if schedule.noise[ts] > 0 else float("inf")
             rows.append(row)
     return rows
 
@@ -695,14 +746,50 @@ def setting_name(kind: str, rule: str, t_star: int, clip: bool) -> str:
 
 
 def select_setting(rows: list[dict], kinds_prefix: str, level: float) -> tuple[str, dict]:
-    """The diffusion setting with the best validation recovery at ``level``, averaged over attacks (pooled expected
-    hits / removed citations per attack). Ties: the first in sorted order. Returns (name, scores of all)."""
+    """The diffusion setting with the best validation recovery at ``level``, averaged over attacks, using the
+    EXPECTED hits under uniform tie-breaking (stable for selection); the REALISED repair's recovery (the protocol's
+    one repair with a recorded tie seed) is reported beside it. Ties: the first in sorted order. Returns (name,
+    {method: {"expected": .., "realised": ..}})."""
     scores = {}
     for method in sorted({r["method"] for r in rows if r["method"].startswith(kinds_prefix)}):
-        per_attack = []
+        exp, real = [], []
         for attack in sorted({r["attack"] for r in rows}):
             sel = [r for r in rows if r["method"] == method and r["attack"] == attack and r["level"] == level]
-            per_attack.append(sum(r["expected_hits"] for r in sel) / max(sum(r["m"] for r in sel), 1))
-        scores[method] = float(np.mean(per_attack))
-    best = max(scores, key=lambda k: (scores[k], -sorted(scores).index(k)))
+            m = max(sum(r["m"] for r in sel), 1)
+            exp.append(sum(r["expected_hits"] for r in sel) / m)
+            real.append(sum(r["realised_hits"] for r in sel) / m)
+        scores[method] = {"expected": float(np.mean(exp)), "realised": float(np.mean(real))}
+    names = sorted(scores)
+    best = max(names, key=lambda k: (scores[k]["expected"], -names.index(k)))
     return best, scores
+
+
+def size_bin(nodes: int, edges: tuple[int, ...]) -> str:
+    """Label of the neighbourhood-size bin: "<e0", "e0-e1", ..., ">=eK"."""
+    if nodes < edges[0]:
+        return f"<{edges[0]}"
+    for lo, hi in zip(edges, edges[1:]):
+        if lo <= nodes < hi:
+            return f"{lo}-{hi - 1}"
+    return f">={edges[-1]}"
+
+
+def oracle_summary(rows: list[dict], examples_by_group: dict, size_edges: tuple[int, ...]) -> list[dict]:
+    """Recovery (expected and realised, pooled: hits / ALL removed citations) per group x method x attack, per
+    window and per neighbourhood-size bin; rows carry "group" and "nodes"."""
+    out = []
+    keys = sorted({(r["group"], r["method"], r["attack"]) for r in rows})
+    for group, method, attack in keys:
+        sel = [r for r in rows if (r["group"], r["method"], r["attack"]) == (group, method, attack)]
+        splits = [("all", "all", sel)]
+        splits += [("window", w, [r for r in sel if r["window"] == w]) for w in sorted({r["window"] for r in sel})]
+        bins = sorted({size_bin(r["nodes"], size_edges) for r in sel},
+                      key=lambda b: [size_bin(n, size_edges) for n in [1] + list(size_edges)].index(b))
+        splits += [("size", b, [r for r in sel if size_bin(r["nodes"], size_edges) == b]) for b in bins]
+        for kind, value, part in splits:
+            m = sum(r["m"] for r in part)
+            out.append({"group": group, "method": method, "attack": attack, "split": kind, "value": value,
+                        "examples": len(part), "removed": m, "covered": sum(r["covered"] for r in part),
+                        "recovery_expected": sum(r["expected_hits"] for r in part) / max(m, 1),
+                        "recovery_realised": sum(r["realised_hits"] for r in part) / max(m, 1)})
+    return out

@@ -1,0 +1,49 @@
+{
+  "git": {
+    "commit": "f532024cc4b9bfbbc581ee59d686fbf312f60ba3",
+    "dirty": true
+  },
+  "versions": {
+    "python": "3.13.18",
+    "torch": "2.12.0+cu130",
+    "torch_cuda": "13.0",
+    "numpy": "2.4.4",
+    "scipy": "1.17.1",
+    "networkx": "3.6.1",
+    "torch_geometric": "2.8.0.post1",
+    "pandas": "3.0.2",
+    "matplotlib": "3.10.3"
+  },
+  "device": "cpu",
+  "argv": [
+    "scripts/hepth_oracle_check.py",
+    "--config",
+    "configs/hypstab/hepth_diffusion.toml",
+    "--encoder-run",
+    "/tmp/cnfull/hepth_pilot_cn_encoder",
+    "--edges",
+    "/tmp/cit-HepTh.txt.gz",
+    "--out",
+    "/tmp/oracle100",
+    "--set",
+    "oracle_check.centres_per_damage=100"
+  ],
+  "data_sha256": "7df944b502bd7b687b0e7e94ba9b0a87f202693254558ae5f8ea45657697eb32",
+  "code_state": {
+    "commit": "f532024cc4b9bfbbc581ee59d686fbf312f60ba3",
+    "status_lines": [
+      " M configs/hypstab/hepth_diffusion.toml",
+      " M hypstab/collection/hepth_diffusion.py",
+      " M scripts/hepth_diffusion.py",
+      " M tests/hypstab_tests/test_hepth_diffusion.py",
+      "?? scripts/hepth_oracle_check.py"
+    ],
+    "tracked_changes_sha256": "3c923bac3e77cce501fddf183e3e32a3feb7db27214378788980fdd26842e046",
+    "tracked_changes": true
+  },
+  "encoder_run": {
+    "path": "/tmp/cnfull/hepth_pilot_cn_encoder",
+    "encoder_sha256": "78e4550a91184e64801b598283c49994c5cca56cfe81ce88617180cce88e1819",
+    "config_sha256": "b63668b4015523be5d9f6ac4dad213357fb31e75654feda71bb66ad0811b558a"
+  }
+}

@@ -6,14 +6,15 @@ Usage (from the repository root):
         [--edges PATH] [--run-dir DIR]
         [--smoke]                      last 3 training windows, 1 validation window, 5 centres per damage, 2 epochs
         [--resume]                     continue (same configs, data, encoder and tracked code; only
-                                       communities.accept_failures may differ)
+                                       communities.accepted_failures may differ)
         [--set section.key=value ...]  override the diffusion config (TOML syntax); saved in the run
 
 Phases (each resumable; progress printed):
   1. examples (train / validation / holdout series) from the encoder run's config, at the pilot's centre caps
   2. communities per rule, cached (communities_<rule>.pt); every partition in communities.csv (seed, k, iterations,
-     convergence, community sizes). A partition that did not converge or has an empty community STOPS the run with
-     community_failure.json (resume after the check, with communities.accept_failures = true if accepted)
+     convergence, community sizes). A partition that did not converge or has an empty community STOPS the run at
+     once with community_failure.json (resume after the check; to accept THAT example, add its cache key to
+     communities.accepted_failures)
   3. start_gap.csv: condition vs target latent and the start gap per t* (diagnostic, uses hidden edges)
   4. one denoiser per rule (checkpoint_<rule>.pt, denoiser_<rule>.pt written last, history_<rule>.csv)
   5. validation evaluation: every rule x t* x clip for the diffusion and its noise-only twin + encoder,
@@ -49,7 +50,7 @@ _spec = importlib.util.spec_from_file_location("hepth_encoder_script", REPO_ROOT
 ES = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ES)
 
-RESUME_FREE_KEYS = (("communities", "accept_failures"),)
+RESUME_FREE_KEYS = (("communities", "accepted_failures"),)
 
 
 def comparable_toml(text: str) -> dict:
@@ -113,7 +114,7 @@ def main() -> None:
         if not started_before:
             raise SystemExit(f"--resume: nothing to resume in {run_dir}")
         if comparable_toml((run_dir / "config_diffusion.toml").read_text(encoding="utf-8")) != comparable_toml(pilot_toml):
-            raise SystemExit("--resume: the diffusion config differs (only communities.accept_failures may change)")
+            raise SystemExit("--resume: the diffusion config differs (only communities.accepted_failures may change)")
         if (run_dir / "config_base.toml").read_text(encoding="utf-8") != base_toml:
             raise SystemExit("--resume: the encoder run's config differs")
         first = json.loads((run_dir / "run_info.json").read_text(encoding="utf-8"))
@@ -180,12 +181,13 @@ def main() -> None:
                     f"{failure.details['window']}, {failure.details['attack']}, series {failure.details['series']}, "
                     f"level {failure.details['level']}, centre {failure.details['centre']}, "
                     f"{failure.details['nodes']} nodes, k {failure.details['k']}). Details: "
-                    f"{run_dir / 'community_failure.json'}. Check it; to accept, set communities.accept_failures = "
-                    f"true (--set communities.accept_failures=true) and run again with --resume. The partitions "
-                    f"computed so far are kept.")
+                    f"{run_dir / 'community_failure.json'}. Check it; to accept THIS example only, add its key to "
+                    f"communities.accepted_failures (--set 'communities.accepted_failures=[\"{failure.details['cache_key']}\"]', "
+                    f"keeping keys accepted before) and run again with --resume. The partitions computed so far are "
+                    f"kept; any other problematic example stops the run again.")
     pd.DataFrame(records).to_csv(run_dir / "communities.csv", index=False)
     seconds["communities"] = time.time() - t1
-    flagged = [r for r in records if not (r["converged"] and r["empty_communities"] == 0)]
+    flagged = [r for r in records if r["accepted_failure"]]
     log(f"[communities] {len(records)} partitions, {len(flagged)} flagged (accepted), {seconds['communities']:.0f} s")
 
     # ---- 3. start gap (diagnostic)
@@ -240,8 +242,11 @@ def main() -> None:
             for r, x in zip(rows, extra):
                 r.update(x)
         save_part(path, rows)
-        log(f"[evaluate {group}] {method}: recovery at {cfg.sampling.selection_level} "
-            f"{HE.recovery(rows, cfg.sampling.selection_level):.4f} ({time.time() - started:.0f} s)")
+        lv = [r for r in rows if r["level"] == cfg.sampling.selection_level]
+        log(f"[evaluate {group}] {method}: recovery at {cfg.sampling.selection_level} expected "
+            f"{HE.recovery(rows, cfg.sampling.selection_level):.4f}, realised "
+            f"{sum(r['realised_hits'] for r in lv) / max(sum(r['m'] for r in lv), 1):.4f} "
+            f"({time.time() - started:.0f} s)")
         return rows
 
     def baselines(group: str) -> list[dict]:
@@ -271,7 +276,8 @@ def main() -> None:
     selected, selection = HD.select_setting(rows, "diffusion|", cfg.sampling.selection_level)
     _, rule, t_tag, clip_tag = selected.split("|")
     sel = (rule, int(t_tag[1:]), bool(int(clip_tag[4:])))
-    log(f"[selection] {selected} (mean over attacks at {cfg.sampling.selection_level}: {selection[selected]:.4f})")
+    log(f"[selection] {selected} (mean over attacks at {cfg.sampling.selection_level}: expected "
+        f"{selection[selected]['expected']:.4f}, realised repair {selection[selected]['realised']:.4f})")
     seconds["evaluation_validation"] = time.time() - t3
     holdout_rows = []
     if "holdout" in sets:
@@ -301,9 +307,10 @@ def main() -> None:
                             for b in ("encoder", "adamic_adar", sel_twin)}
     summary = {"selected": selected, "selection_scores": selection, "training": training,
                "communities": {"partitions": len(records), "flagged_accepted": len(flagged)},
-               "start_gap_median": {f"{r}|t{t}": float(np.median([g[f'start_gap_t{t}'] for g in gap_rows
-                                                                   if g["rule"] == r]))
-                                    for r in cfg.communities.rules for t in cfg.sampling.t_stars},
+               "start_gap_median": {f"{r}|{part}|t{t}": float(np.nanmedian([g[f'start_gap_{part}_t{t}']
+                                                                            for g in gap_rows if g["rule"] == r]))
+                                    for r in cfg.communities.rules for part in ("centre", "candidates", "all")
+                                    for t in cfg.sampling.t_stars},
                "results": ES.summarise(rows), "results_holdout": ES.summarise(holdout_rows) if holdout_rows else None,
                "paired": paired, "memory": memory, "seconds": seconds,
                "note": "oracle_target decodes the encoding of the TARGET graph (uses the hidden edges): a diagnostic "
@@ -313,7 +320,7 @@ def main() -> None:
     for key, value in summary["results"].items():
         if key.endswith(f"|{level}") and (key.split("|")[0] in ("encoder", "adamic_adar", "oracle_target", "random")
                                           or key.startswith(selected + "|") or key.startswith(sel_twin + "|")):
-            log(f"{key:<55} recovery {value['recovery_expected']:.3f}")
+            log(f"{key:<55} recovery {value['recovery_expected']:.3f} (realised {value['recovery_realised']:.3f})")
     for name, block in paired.items():
         for comparison, values in block.items():
             for key, v in values.items():

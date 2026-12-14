@@ -1,0 +1,26 @@
+{
+  "seconds_total": 928.5697121620178,
+  "seconds_scoring": {
+    "train|encoder": 45.378302812576294,
+    "train|oracle_target": 45.57633399963379,
+    "train|adamic_adar": 3.2147927284240723,
+    "train|common_neighbours": 3.461961030960083,
+    "train|random": 0.46625423431396484,
+    "validation|encoder": 52.30737042427063,
+    "validation|oracle_target": 52.63606643676758,
+    "validation|adamic_adar": 2.474490165710449,
+    "validation|common_neighbours": 2.6015002727508545,
+    "validation|random": 0.44848084449768066,
+    "holdout|encoder": 51.27579879760742,
+    "holdout|oracle_target": 50.49565625190735,
+    "holdout|adamic_adar": 2.6829874515533447,
+    "holdout|common_neighbours": 2.4485814571380615,
+    "holdout|random": 0.3637044429779053
+  },
+  "peak_rss_mb": 2843,
+  "examples": {
+    "train": 3800,
+    "validation": 2400,
+    "holdout": 2400
+  }
+}

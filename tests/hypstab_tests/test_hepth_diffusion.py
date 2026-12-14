@@ -54,8 +54,9 @@ def parts_of(model, examples, cfg, base, rule="fixed", cache=None):
 
 def test_config_file_loads_and_checks():
     cfg = HD.load_pilot_config(PILOT)
-    assert cfg.communities.max_iter == 300 and cfg.communities.accept_failures is False
-    assert "accept_failures" not in cfg.communities.settings() and "max_iter" in cfg.communities.settings()
+    assert cfg.communities.max_iter == 300 and cfg.communities.accepted_failures == ()
+    assert "accepted_failures" not in cfg.communities.settings() and "max_iter" in cfg.communities.settings()
+    assert cfg.oracle_check.level == 0.3 and cfg.oracle_check.centres_per_damage == 10
     cfg.check_against(H.load_hepth_config(CONFIG))
     with pytest.raises(ConfigError):
         pilot_config(sampling={"t_stars": [1000]})
@@ -87,33 +88,53 @@ def test_cache_key_is_specific_to_example_encoder_and_settings(setup):
     assert key != HD.cache_key(e, "fixed", sec, base, "other encoder")
     assert key != HD.cache_key(e, "fixed", dataclasses.replace(sec, max_iter=7), base, "enc")
     assert key != HD.cache_key(e, "fixed", dataclasses.replace(sec, seed=1), base, "enc")
-    assert key == HD.cache_key(e, "fixed", dataclasses.replace(sec, accept_failures=True), base, "enc")
+    assert key == HD.cache_key(e, "fixed", dataclasses.replace(sec, accepted_failures=("x",)), base, "enc")
     changed = dataclasses.replace(e, ex=dataclasses.replace(e.ex, edges=e.ex.edges[1:]))   # same identity, other damage
     assert key != HD.cache_key(changed, "fixed", sec, base, "enc")
     assert key != HD.cache_key(e, "fixed", sec, dataclasses.replace(base, damage=dataclasses.replace(base.damage, seed=5)),
                                "enc")
 
 
-def test_failure_stops_is_cached_flagged_and_accepted_only_on_request(setup, tmp_path, monkeypatch):
+def test_failure_stops_at_once_and_only_the_checked_example_is_accepted(setup, tmp_path, monkeypatch):
     base, train, val, model = setup
     cfg = pilot_config(communities={"max_iter": 1, "rules": ["per_size_capped"], "per_size": 2})
     big = sorted(range(len(train)), key=lambda i: -len(train[i].ex.nodes))[:3]
     examples = [train[i] for i in big]
     cache = HD.CommunityCache(tmp_path / "c.pt")
+    real = HD.partition
+    calls = []
+    monkeypatch.setattr(HD, "partition", lambda *a, **k: calls.append(1) or real(*a, **k))
     with pytest.raises(HD.CommunityFailure) as failure:
         parts_of(model, examples, cfg, base, "per_size_capped", cache)
+    assert len(calls) == 1                                                 # stopped right after the first problem
+    first_key = failure.value.details["cache_key"]
     assert failure.value.details["problem"] == "did not converge" and failure.value.details["iterations"] == 1
     stored = HD.CommunityCache(tmp_path / "c.pt")
-    assert len(stored.entries) == 3 and not all(HD.Partition(**v).ok for v in stored.entries.values())
-    calls = []
-    monkeypatch.setattr(HD, "partition", lambda *a, **k: calls.append(1))
-    accepted = dataclasses.replace(cfg, communities=dataclasses.replace(cfg.communities, accept_failures=True))
-    out = parts_of(model, examples, accepted, base, "per_size_capped", stored)
-    assert len(out) == 3 and not calls                                     # read back, not recomputed
+    assert list(stored.entries) == [first_key] and not HD.Partition(**stored.entries[first_key]).ok
+    accept = lambda keys: dataclasses.replace(cfg, communities=dataclasses.replace(cfg.communities,   # noqa: E731
+                                                                                   accepted_failures=tuple(keys)))
+    with pytest.raises(HD.CommunityFailure) as second:                     # the checked one passes, the NEXT stops
+        parts_of(model, examples, accept([first_key]), base, "per_size_capped", stored)
+    second_key = second.value.details["cache_key"]
+    assert second_key != first_key
+    assert len(calls) == len(stored.entries)                               # nothing computed twice (first read back)
+    assert list(stored.entries)[-1] == second_key                          # nothing computed after the problem
+    keys = [HD.cache_key(e, "per_size_capped", cfg.communities, base, "enc") for e in examples]
+    bad = [k for k in keys if k in stored.entries and not HD.Partition(**stored.entries[k]).ok]
+    with pytest.raises(HD.CommunityFailure) as cached:                     # a cached problem stops before computing
+        parts_of(model, examples, accept([first_key]), base, "per_size_capped", stored)
+    assert cached.value.details["cache_key"] == second_key and len(calls) == len(stored.entries)
+    records = []
+    out = HD.ensure_partitions(model, examples, "per_size_capped", accept(keys), base, "enc", stored, "cpu",
+                               log=lambda m: None, records=records)
+    assert len(out) == 3 and len(calls) == 3 and len(bad) >= 2
+    assert [r["accepted_failure"] for r in records] == [not p.ok for p in out]
     more = dataclasses.replace(cfg, communities=dataclasses.replace(cfg.communities, max_iter=2))
-    with pytest.raises(TypeError):                                          # new settings -> recomputed (stub called)
+    try:                                                                   # other settings -> new keys, recomputed
         parts_of(model, examples, more, base, "per_size_capped", stored)
-    assert calls
+    except HD.CommunityFailure:
+        pass
+    assert len(calls) > 3
 
 
 def test_empty_community_stops(setup, monkeypatch):
@@ -211,10 +232,15 @@ def test_start_gap_and_oracle(setup):
     cfg = pilot_config()
     parts = parts_of(model, val, cfg, base)
     rows = HD.start_gap(model, val, parts, "fixed", cfg, base, "cpu")
-    assert len(rows) == len(val) and all(r["start_gap_t5"] >= 0 for r in rows)
+    assert len(rows) == len(val)
     for r in rows:
+        for part in ("centre", "candidates", "all"):
+            assert f"start_gap_{part}_t5" in r and f"mean_sq_condition_minus_target_{part}" in r
         if r["covered"] == 0:
-            assert r["mean_sq_condition_minus_target"] == pytest.approx(0, abs=1e-10)
+            assert r["mean_sq_condition_minus_target_all"] == pytest.approx(0, abs=1e-10)
+            assert r["mean_sq_condition_minus_target_centre"] == pytest.approx(0, abs=1e-10)
+    covered = [r for r in rows if r["covered"] > 0]
+    assert covered and all(r["mean_sq_condition_minus_target_centre"] > 0 for r in covered)
     oracle = HD.oracle_scores(model, val, base, "cpu", 400)
     assert all(len(s) == len(e.ex.candidates) for s, e in zip(oracle, val))
 
@@ -224,8 +250,23 @@ def test_select_setting():
     for method, hits in (("diffusion|a|t1|clip0", 1), ("diffusion|b|t1|clip0", 3), ("noise_only|a|t1|clip0", 9)):
         for attack in ("random", "medium_degree"):
             rows.append({"method": method, "attack": attack, "level": 0.3, "expected_hits": hits, "m": 10})
+    for r in rows:
+        r["realised_hits"] = r["expected_hits"] - 1
     best, scores = HD.select_setting(rows, "diffusion|", 0.3)
-    assert best == "diffusion|b|t1|clip0" and scores[best] == pytest.approx(0.3)
+    assert best == "diffusion|b|t1|clip0" and scores[best]["expected"] == pytest.approx(0.3)
+    assert scores[best]["realised"] == pytest.approx(0.2) and "noise_only|a|t1|clip0" not in scores
+
+
+def test_size_bins_and_oracle_summary():
+    edges = (100, 500)
+    assert [HD.size_bin(n, edges) for n in (5, 100, 499, 500, 9000)] == ["<100", "100-499", "100-499", ">=500",
+                                                                          ">=500"]
+    rows = [{"group": "validation", "method": "x", "attack": "random", "window": w, "nodes": n, "m": 4,
+             "covered": 3, "expected_hits": h, "realised_hits": h} for w, n, h in ((0, 50, 1), (1, 700, 3))]
+    s = {(r["split"], r["value"]): r for r in HD.oracle_summary(rows, {}, edges)}
+    assert s[("all", "all")]["recovery_expected"] == pytest.approx(0.5)
+    assert s[("window", 1)]["recovery_expected"] == pytest.approx(0.75)
+    assert s[("size", "<100")]["examples"] == 1 and s[("size", ">=500")]["removed"] == 4
 
 
 def _run(script, args):
@@ -258,20 +299,51 @@ def test_script_smoke_stops_on_failure_and_resumes(tmp_path):
     assert details["iterations"] == 1 and "seed" in details
     refused = _run(SCRIPT, common + ["--set", "communities.max_iter=2", "--resume"])
     assert refused.returncode != 0 and "diffusion config differs" in (refused.stdout + refused.stderr)
-    ok = _run(SCRIPT, common + ["--set", "communities.max_iter=1", "--set", "communities.accept_failures=true",
-                                "--resume"])
+    key1 = details["cache_key"]
+    again = _run(SCRIPT, common + ["--set", "communities.max_iter=1", "--set",
+                                   f'communities.accepted_failures=["{key1}"]', "--resume"])
+    assert again.returncode != 0 and "STOPPED: K-means" in again.stdout + again.stderr   # the NEXT example stops it
+    assert json.loads((tmp_path / "d" / "community_failure.json").read_text())["cache_key"] != key1
+    full = tmp_path / "d2"                                                    # a fresh run at max_iter 300
+    ok = _run(SCRIPT, [x if x != str(tmp_path / "d") else str(full) for x in common])
     assert ok.returncode == 0, ok.stdout[-2000:] + ok.stderr[-3000:]
-    assert "[selection]" in ok.stdout and "done ->" in ok.stdout
-    summary = json.loads((tmp_path / "d" / "summary.json").read_text())
-    assert summary["communities"]["flagged_accepted"] > 0
+    assert "[selection]" in ok.stdout and "realised repair" in ok.stdout and "done ->" in ok.stdout
+    tmp_path = full
     import pandas as pd
-    ev = pd.read_csv(tmp_path / "d" / "evaluation.csv")
+    ev = pd.read_csv(tmp_path / "evaluation.csv")
     methods = set(ev["method"])
     assert {"encoder", "adamic_adar", "common_neighbours", "random", "oracle_target"} <= methods
     assert any(m.startswith("diffusion|") for m in methods) and any(m.startswith("noise_only|") for m in methods)
     per = ev.groupby("method").size()
     assert per.nunique() == 1                                               # every method on the same examples
-    comm = pd.read_csv(tmp_path / "d" / "communities.csv")
+    comm = pd.read_csv(tmp_path / "communities.csv")
     assert {"seed", "iterations", "converged", "empty_communities", "k", "distinct_points"} <= set(comm.columns)
     assert (comm["k"] <= comm["distinct_points"]).all()
-    assert (tmp_path / "d" / "evaluation_holdout.csv").exists() and (tmp_path / "d" / "start_gap.csv").exists()
+    assert (tmp_path / "evaluation_holdout.csv").exists() and (tmp_path / "start_gap.csv").exists()
+    assert json.loads((tmp_path / "summary.json").read_text())["communities"]["flagged_accepted"] == 0
+
+
+def test_oracle_check_script(tmp_path):
+    path, papers, rows = _write_synthetic(tmp_path)
+    enc_script = Path(__file__).resolve().parents[2] / "scripts" / "hepth_encoder.py"
+    enc = _run(enc_script, ["--config", str(CONFIG), "--edges", str(path), "--run-dir", str(tmp_path / "enc"),
+                            "--set", f"data.expected_papers={papers}", "--set", f"data.expected_rows={rows}",
+                            "--set", "encoder.max_epochs=1", "--set", "encoder.dim=16",
+                            "--set", "split.train_share=0.6", "--set", "split.validation_share=0.2",
+                            "--set", "encoder_training.train_first_year=1995",
+                            "--set", "encoder_training.val_series=1", "--set", "encoder_training.holdout_val_series=1",
+                            "--set", "features.pe_dim=2", "--set", "run.device='cpu'", "--smoke"])
+    assert enc.returncode == 0, enc.stderr[-2000:]
+    script = Path(__file__).resolve().parents[2] / "scripts" / "hepth_oracle_check.py"
+    res = _run(script, ["--config", str(PILOT), "--encoder-run", str(tmp_path / "enc"), "--edges", str(path),
+                        "--out", str(tmp_path / "o"), "--set", "oracle_check.centres_per_damage=4"])
+    assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-3000:]
+    import pandas as pd
+    r = pd.read_csv(tmp_path / "o" / "oracle_rows.csv")
+    assert set(r["group"]) == {"train", "validation", "holdout"} and set(r["level"]) == {0.3}
+    assert set(r["method"]) == {"encoder", "oracle_target", "adamic_adar", "common_neighbours", "random"}
+    assert r.groupby("method").size().nunique() == 1                        # same examples for every method
+    assert (r.groupby(["group", "window", "attack", "series"])["centre"].nunique() <= 4).all()
+    s = pd.read_csv(tmp_path / "o" / "oracle_summary.csv")
+    assert {"all", "window", "size"} == set(s["split"])
+    assert (tmp_path / "o" / "oracle_check.json").exists()

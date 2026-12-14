@@ -17,9 +17,11 @@ max_iter = 300                           # [students + second chat 2026-12-14] l
 frechet_steps = 100                      # hyperbolic_kmeans default
 frechet_tol = 1e-9                       # hyperbolic_kmeans default
 seed = 20261215
-accept_failures = false                  # false = stop at a partition that did not converge or has an empty community
-                                         # (details in community_failure.json); set true ONLY after checking it, then
-                                         # --resume (this key changes no partition and may differ on resume)
+accepted_failures = []                   # cache keys of CHECKED problematic partitions (not converged / empty
+                                         # community) that may be used [second chat 2026-12-14: per example, never
+                                         # global]. Any other one stops the run at once (community_failure.json gives
+                                         # its key); add the key after checking it, then --resume (this key changes no
+                                         # partition and may differ on resume)
 
 [diffusion]
 timesteps = 1000                         # [paper]
@@ -47,3 +49,11 @@ t_stars = [100, 300, 600]                # [NO SOURCE] pilot grid; a_999 ~ 0.39 
 clip_options = [false, true]             # [second chat 2026-12-14] clip x0_hat to [-1, 1] on vs off
 noise_seed = 20261220
 selection_level = 0.3                    # [students] the primary level, as the encoder's early stopping
+
+[oracle_check]
+# oracle_target ONLY (decode the encoding of the graph WITH the centre's hidden citations), before any community /
+# denoiser work [second chat 2026-12-14]; compared on the same examples with the encoder and Adamic-Adar
+groups = ["train", "validation", "holdout"]   # never test
+level = 0.3                              # [second chat] start at 30 %
+centres_per_damage = 10                  # [second chat] limited sample; time measured
+size_bins = [100, 500, 1000, 2500]       # neighbourhood sizes (nodes), as the community check
