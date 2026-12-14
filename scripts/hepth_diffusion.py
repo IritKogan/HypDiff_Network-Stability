@@ -230,18 +230,23 @@ def main() -> None:
     et = base.encoder_training
     parts_dir = run_dir / "eval_parts"
     parts_dir.mkdir(exist_ok=True)
-    sample_info = []
+    method_seconds = {}                       # per group / method: wall time (and CUDA peak) of computing it
 
     def method_rows(group: str, method: str, compute) -> list[dict]:
         path = parts_dir / f"{group}__{method.replace('|', '__')}.pt"
         if path.exists():
             return torch.load(path, weights_only=False)
         started = time.time()
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats()
         scores, extra = compute()
         rows = HE.evaluate(sets[group], scores, et.tie_seed, method)
         if extra is not None:
             for r, x in zip(rows, extra):
                 r.update(x)
+        method_seconds[f"{group}|{method}"] = {
+            "seconds": time.time() - started, "examples": len(rows),
+            "cuda_peak_mb": torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None}
         save_part(path, rows)
         lv = [r for r in rows if r["level"] == cfg.sampling.selection_level]
         log(f"[evaluate {group}] {method}: recovery at {cfg.sampling.selection_level} expected "
@@ -316,6 +321,7 @@ def main() -> None:
                                     + [f"offset_zero_noise_{{part}}_t{t}" for t in cfg.sampling.t_stars]},
                "results": ES.summarise(rows), "results_holdout": ES.summarise(holdout_rows) if holdout_rows else None,
                "paired": paired, "memory": memory, "seconds": seconds,
+               "seconds_per_method": method_seconds,
                "note": "oracle_target decodes the encoding of the TARGET graph (uses the hidden edges): a diagnostic "
                        "reference, never a method"}
     ES.atomic_write_text(run_dir / "summary.json", json.dumps(summary, indent=2, default=float))

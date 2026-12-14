@@ -237,6 +237,8 @@ def test_start_gap_and_oracle(setup):
         for part in ("centre", "candidates", "all"):
             assert f"mean_sq_condition_minus_target_{part}" in r and 0 <= r[f"zero_noise_share_{part}"] <= 1
             assert f"offset_ratio_{part}_t5" in r and f"offset_zero_noise_{part}_t5" in r
+            assert f"offset_zero_noise_max_{part}_t5" in r and f"zero_noise_tangent_zero_share_{part}" in r
+            assert f"zero_noise_offset_nonzero_share_{part}" in r
         if r["covered"] == 0:
             assert r["mean_sq_condition_minus_target_all"] == pytest.approx(0, abs=1e-10)
             assert r["mean_sq_condition_minus_target_centre"] == pytest.approx(0, abs=1e-10)

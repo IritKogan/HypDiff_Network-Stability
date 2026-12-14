@@ -705,6 +705,9 @@ def oracle_scores(model, examples, base: H.HepthConfig, device, max_nodes: int) 
     return out
 
 
+ZERO_TOL = 1e-7      # |value| at or below which a float32 latent coordinate counts as 0 [NO SOURCE]
+
+
 def noise_variance_factor(mode: str) -> float:
     """Variance of one noise coordinate per unit s_t^2 where its sign is non-zero: |e| (folded) has variance
     1 - 2/pi (its mean sqrt(2/pi) s_t sign is the SAME at the start of sampling and in training, so it cancels in
@@ -721,7 +724,12 @@ def start_gap(model, examples, parts, rule: str, cfg: DiffusionPilotConfig, base
     CENTRE, the CANDIDATE nodes (other end of every candidate pair) and ALL nodes (second chat 2026-12-14) - reported:
       zero_noise_share_<set>         share of coordinates whose sign is 0 (sgn(logmap0(centre)) = 0): they get NO
                                      noise at any t, so any offset there is never covered by noise
-      offset_zero_noise_<set>_t<t*>  mean a^2 (c0 - x0)^2 over those coordinates
+      offset_zero_noise_<set>_t<t*>  mean a^2 (c0 - x0)^2 over those coordinates; also its MAX
+                                     (offset_zero_noise_max_<set>_t<t*>) and the share of them with a non-zero
+                                     offset (zero_noise_offset_nonzero_share_<set>, |c0 - x0| > ZERO_TOL)
+      zero_noise_tangent_zero_share_<set>  share of the zero-noise coordinates where BOTH tangent vectors
+                                     (condition and target, before standardisation) are 0 (|v| <= ZERO_TOL); note
+                                     a tangent 0 becomes -mean / std after standardisation, not 0
       offset_ratio_<set>_t<t*>       mean a^2 (c0 - x0)^2 / (s^2 v) over the coordinates WITH noise, v = per-unit
                                      noise variance (1 - 2/pi folded, 1 Gaussian)
     A small ratio is necessary, not sufficient, for the start to look like training data: it compares squared
@@ -736,6 +744,10 @@ def start_gap(model, examples, parts, rule: str, cfg: DiffusionPilotConfig, base
             sl = slice(lat.offsets[j], lat.offsets[j + 1])
             ex = examples[i].ex
             sq = (lat.c0[sl] - lat.x0[sl]) ** 2                               # (n, dim)
+            v_c = lat.c0[sl] * lat.std[sl] + lat.mean[sl]                       # tangent vectors again
+            v_t = lat.x0[sl] * lat.std[sl] + lat.mean[sl]
+            both_zero = (v_c.abs() <= ZERO_TOL) & (v_t.abs() <= ZERO_TOL)
+            moved = sq.sqrt() > ZERO_TOL
             noisy_coord = lat.signs[sl] != 0
             cand = ex.candidates.astype(np.int64)
             other = np.unique(np.where(cand[:, 0] == ex.centre_local, cand[:, 1], cand[:, 0])) if len(cand) \
@@ -750,6 +762,12 @@ def start_gap(model, examples, parts, rule: str, cfg: DiffusionPilotConfig, base
             for name, nodes in sets.items():
                 d, has = sq[nodes], noisy_coord[nodes]
                 nan = float("nan")
+                none = ~has
+                row[f"zero_noise_offset_nonzero_share_{name}"] = float(moved[nodes][none].float().mean()) \
+                    if bool(none.any()) else nan
+                row[f"zero_noise_tangent_zero_share_{name}"] = float(both_zero[nodes][none].float().mean()) \
+                    if bool(none.any()) else nan
+                off_max = float(d[none].max()) if bool(none.any()) else nan
                 row[f"mean_sq_condition_minus_target_{name}"] = float(d.mean()) if d.numel() else nan
                 row[f"zero_noise_share_{name}"] = float((~has).float().mean()) if d.numel() else nan
                 on = float(d[has].mean()) if bool(has.any()) else nan
@@ -758,6 +776,7 @@ def start_gap(model, examples, parts, rule: str, cfg: DiffusionPilotConfig, base
                     a2, s2 = schedule.signal[ts] ** 2, schedule.noise[ts] ** 2
                     row[f"offset_ratio_{name}_t{ts}"] = a2 * on / (s2 * v) if s2 > 0 else float("inf")
                     row[f"offset_zero_noise_{name}_t{ts}"] = a2 * off
+                    row[f"offset_zero_noise_max_{name}_t{ts}"] = a2 * off_max
             rows.append(row)
     return rows
 
