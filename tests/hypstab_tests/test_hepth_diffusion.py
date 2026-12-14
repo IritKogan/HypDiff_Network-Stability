@@ -314,6 +314,16 @@ def test_script_smoke_stops_on_failure_and_resumes(tmp_path):
     ok = _run(SCRIPT, [x if x != str(tmp_path / "d") else str(full) for x in common])
     assert ok.returncode == 0, ok.stdout[-2000:] + ok.stderr[-3000:]
     assert "[selection]" in ok.stdout and "realised repair" in ok.stdout and "done ->" in ok.stdout
+    assert "0 partitions loaded from the cache" in ok.stdout
+    first_summary = json.loads((full / "summary.json").read_text())
+    timed = first_summary["seconds_per_method"]
+    assert timed and all(v["seconds"] >= 0 and v["examples"] > 0 for v in timed.values())
+    (full / "summary.json").unlink()                                         # stopped after the evaluation parts
+    again = _run(SCRIPT, [x if x != str(tmp_path / "d") else str(full) for x in common] + ["--resume"])
+    assert again.returncode == 0, again.stdout[-2000:] + again.stderr[-3000:]
+    assert " computed" in again.stdout and "loaded from the cache, 0 computed" in again.stdout
+    assert "loaded from validation__encoder.pt" in again.stdout
+    assert json.loads((full / "summary.json").read_text())["seconds_per_method"] == timed   # timing kept on resume
     tmp_path = full
     import pandas as pd
     ev = pd.read_csv(tmp_path / "evaluation.csv")
@@ -353,3 +363,19 @@ def test_oracle_check_script(tmp_path):
     s = pd.read_csv(tmp_path / "o" / "oracle_summary.csv")
     assert {"all", "window", "size"} == set(s["split"])
     assert (tmp_path / "o" / "oracle_check.json").exists()
+
+
+def test_overall_cuda_peak_is_the_maximum_over_methods(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("hd_script", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    timing = {"v|a": {"seconds": 1, "cuda_peak_mb": 300.0}, "v|b": {"seconds": 1, "cuda_peak_mb": 900.0},
+              "v|c": {"seconds": 1, "cuda_peak_mb": 100.0}, "v|old": {"note": "timing not recorded"}}
+    assert mod.overall_cuda_peak(timing) == 900.0                      # not the last method's 100
+    assert mod.overall_cuda_peak({"v|a": {"seconds": 1, "cuda_peak_mb": None}}) is None
+    path = tmp_path / "p.pt"
+    mod.save_part(path, [{"x": 1}], {"seconds": 2.0, "examples": 1, "cuda_peak_mb": 5.0})
+    assert mod.load_part(path) == ([{"x": 1}], {"seconds": 2.0, "examples": 1, "cuda_peak_mb": 5.0})
+    torch.save([{"x": 1}], path)                                       # a part written by the earlier format
+    assert mod.load_part(path) == ([{"x": 1}], None)

@@ -413,9 +413,8 @@ def ensure_partitions(model, examples: list[HE.Example], rule: str, cfg: Diffusi
                 cache.save()
                 log(f"[communities {rule}] {new}/{len(todo)} new partitions, {time.time() - started:.0f} s")
     cache.save()
-    if todo:
-        log(f"[communities {rule}] {len(todo)} new, {len(examples) - len(todo)} from the cache, "
-            f"{time.time() - started:.0f} s")
+    log(f"[communities {rule}] {len(examples) - len(todo)} partitions loaded from the cache, {len(todo)} computed, "
+        f"{time.time() - started:.0f} s")
     out = []
     for i, k in enumerate(keys):
         p = cache.get(k)

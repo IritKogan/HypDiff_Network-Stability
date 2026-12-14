@@ -62,10 +62,26 @@ def comparable_toml(text: str) -> dict:
     return raw
 
 
-def save_part(path: Path, rows: list[dict]) -> None:
+def save_part(path: Path, rows: list[dict], timing: dict) -> None:
+    """One evaluated method: its rows AND its timing (seconds, examples, CUDA peak), so a resumed run's summary is
+    complete."""
     tmp = path.with_name(path.name + ".tmp")
-    torch.save(rows, tmp)
+    torch.save({"rows": rows, "timing": timing}, tmp)
     tmp.replace(path)
+
+
+def load_part(path: Path) -> tuple[list[dict], dict | None]:
+    part = torch.load(path, weights_only=False)
+    if isinstance(part, list):                       # parts written before adf2aa0's successor: rows only
+        return part, None
+    return part["rows"], part["timing"]
+
+
+def overall_cuda_peak(method_timing: dict) -> float | None:
+    """Largest CUDA peak over the evaluated methods (the meter is reset before every method, so the peak read at
+    the end would be the LAST method's only)."""
+    peaks = [t["cuda_peak_mb"] for t in method_timing.values() if t and t.get("cuda_peak_mb") is not None]
+    return max(peaks) if peaks else None
 
 
 def main() -> None:
@@ -235,7 +251,10 @@ def main() -> None:
     def method_rows(group: str, method: str, compute) -> list[dict]:
         path = parts_dir / f"{group}__{method.replace('|', '__')}.pt"
         if path.exists():
-            return torch.load(path, weights_only=False)
+            rows, timing = load_part(path)
+            method_seconds[f"{group}|{method}"] = timing if timing is not None else {"note": "timing not recorded"}
+            log(f"[evaluate {group}] {method}: loaded from {path.name}")
+            return rows
         started = time.time()
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
@@ -244,10 +263,10 @@ def main() -> None:
         if extra is not None:
             for r, x in zip(rows, extra):
                 r.update(x)
-        method_seconds[f"{group}|{method}"] = {
-            "seconds": time.time() - started, "examples": len(rows),
-            "cuda_peak_mb": torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None}
-        save_part(path, rows)
+        timing = {"seconds": time.time() - started, "examples": len(rows),
+                  "cuda_peak_mb": torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None}
+        method_seconds[f"{group}|{method}"] = timing
+        save_part(path, rows, timing)
         lv = [r for r in rows if r["level"] == cfg.sampling.selection_level]
         log(f"[evaluate {group}] {method}: recovery at {cfg.sampling.selection_level} expected "
             f"{HE.recovery(rows, cfg.sampling.selection_level):.4f}, realised "
@@ -292,8 +311,7 @@ def main() -> None:
         for kind in ("diffusion", "noise_only"):
             holdout_rows += diffusion_rows("holdout", kind, *sel)
         seconds["evaluation_holdout"] = time.time() - t4
-    if device.type == "cuda":
-        memory["cuda_peak_mb_evaluation"] = torch.cuda.max_memory_allocated() / 2**20
+    memory["cuda_peak_mb_evaluation"] = overall_cuda_peak(method_seconds)    # max over methods (None on CPU)
     memory["peak_rss_mb_end"] = ES.peak_rss_mb()
 
     # ---- 7. outputs
