@@ -235,11 +235,15 @@ def test_start_gap_and_oracle(setup):
     assert len(rows) == len(val)
     for r in rows:
         for part in ("centre", "candidates", "all"):
-            assert f"start_gap_{part}_t5" in r and f"mean_sq_condition_minus_target_{part}" in r
+            assert f"mean_sq_condition_minus_target_{part}" in r and 0 <= r[f"zero_noise_share_{part}"] <= 1
+            assert f"offset_ratio_{part}_t5" in r and f"offset_zero_noise_{part}_t5" in r
         if r["covered"] == 0:
             assert r["mean_sq_condition_minus_target_all"] == pytest.approx(0, abs=1e-10)
             assert r["mean_sq_condition_minus_target_centre"] == pytest.approx(0, abs=1e-10)
     covered = [r for r in rows if r["covered"] > 0]
+    assert HD.noise_variance_factor("folded") == pytest.approx(1 - 2 / np.pi)
+    e = torch.randn(200000).abs()
+    assert float(e.var()) == pytest.approx(HD.noise_variance_factor("folded"), rel=0.02)
     assert covered and all(r["mean_sq_condition_minus_target_centre"] > 0 for r in covered)
     oracle = HD.oracle_scores(model, val, base, "cpu", 400)
     assert all(len(s) == len(e.ex.candidates) for s, e in zip(oracle, val))

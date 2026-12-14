@@ -15,7 +15,8 @@ Phases (each resumable; progress printed):
      convergence, community sizes). A partition that did not converge or has an empty community STOPS the run at
      once with community_failure.json (resume after the check; to accept THAT example, add its cache key to
      communities.accepted_failures)
-  3. start_gap.csv: condition vs target latent and the start gap per t* (diagnostic, uses hidden edges)
+  3. start_gap.csv: offset between the sampling start and the training x_{t*} per t*, centre / candidates / all
+     nodes, with the share of coordinates that get no noise (sign 0) - diagnostic, uses hidden edges
   4. one denoiser per rule (checkpoint_<rule>.pt, denoiser_<rule>.pt written last, history_<rule>.csv)
   5. validation evaluation: every rule x t* x clip for the diffusion and its noise-only twin + encoder,
      adamic_adar, common_neighbours, random and oracle_target (DIAGNOSTIC: decodes the target encoding, uses the hidden
@@ -307,10 +308,12 @@ def main() -> None:
                             for b in ("encoder", "adamic_adar", sel_twin)}
     summary = {"selected": selected, "selection_scores": selection, "training": training,
                "communities": {"partitions": len(records), "flagged_accepted": len(flagged)},
-               "start_gap_median": {f"{r}|{part}|t{t}": float(np.nanmedian([g[f'start_gap_{part}_t{t}']
-                                                                            for g in gap_rows if g["rule"] == r]))
+               "start_gap_median": {f"{r}|{part}|{metric}": float(np.nanmedian([g[metric.format(part=part)]
+                                                                                 for g in gap_rows if g["rule"] == r]))
                                     for r in cfg.communities.rules for part in ("centre", "candidates", "all")
-                                    for t in cfg.sampling.t_stars},
+                                    for metric in ["zero_noise_share_{part}"]
+                                    + [f"offset_ratio_{{part}}_t{t}" for t in cfg.sampling.t_stars]
+                                    + [f"offset_zero_noise_{{part}}_t{t}" for t in cfg.sampling.t_stars]},
                "results": ES.summarise(rows), "results_holdout": ES.summarise(holdout_rows) if holdout_rows else None,
                "paired": paired, "memory": memory, "seconds": seconds,
                "note": "oracle_target decodes the encoding of the TARGET graph (uses the hidden edges): a diagnostic "

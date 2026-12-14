@@ -705,38 +705,59 @@ def oracle_scores(model, examples, base: H.HepthConfig, device, max_nodes: int) 
     return out
 
 
+def noise_variance_factor(mode: str) -> float:
+    """Variance of one noise coordinate per unit s_t^2 where its sign is non-zero: |e| (folded) has variance
+    1 - 2/pi (its mean sqrt(2/pi) s_t sign is the SAME at the start of sampling and in training, so it cancels in
+    the offset); a Gaussian e has variance 1."""
+    return 1.0 - 2.0 / np.pi if mode == "folded" else 1.0
+
+
 @torch.no_grad()
 def start_gap(model, examples, parts, rule: str, cfg: DiffusionPilotConfig, base: H.HepthConfig, device) -> list[dict]:
-    """Per example, d = mean (c0 - x0)^2 (condition vs target latent) over three node sets: the CENTRE alone, the
-    CANDIDATE nodes (the other end of every candidate pair) and ALL nodes of the neighbourhood (the removed citations
-    touch the centre, so a mean over a large neighbourhood can hide the change there; second chat 2026-12-14).
-    Per t*: start gap a_{t*}^2 d / s_{t*}^2 for each set = squared offset between where sampling starts and where
-    training puts x_{t*}, in units of the noise variance. A small value is necessary, not sufficient, for the start to
-    look like training data. Also max |c0| and the share of condition coordinates beyond 1 (what clip would cut).
-    Uses the hidden edges: diagnostic only."""
+    """Diagnostic of where sampling starts vs where training puts x_{t*} (uses the hidden edges).
+
+    Sampling starts from a_{t*} c0 + s_{t*} n, training from a_{t*} x0 + s_{t*} n, with the SAME noise law
+    n = |e| * signs (folded) or e * signs. The two differ only by the offset a_{t*} (c0 - x0). Per node set - the
+    CENTRE, the CANDIDATE nodes (other end of every candidate pair) and ALL nodes (second chat 2026-12-14) - reported:
+      zero_noise_share_<set>         share of coordinates whose sign is 0 (sgn(logmap0(centre)) = 0): they get NO
+                                     noise at any t, so any offset there is never covered by noise
+      offset_zero_noise_<set>_t<t*>  mean a^2 (c0 - x0)^2 over those coordinates
+      offset_ratio_<set>_t<t*>       mean a^2 (c0 - x0)^2 / (s^2 v) over the coordinates WITH noise, v = per-unit
+                                     noise variance (1 - 2/pi folded, 1 Gaussian)
+    A small ratio is necessary, not sufficient, for the start to look like training data: it compares squared
+    offsets with the noise variance coordinate by coordinate, not the two distributions (second chat 2026-12-14).
+    Also d = mean (c0 - x0)^2 per set, max |c0| and the share of condition coordinates beyond 1 (what clip cuts)."""
     schedule = schedule_of(cfg, base.geometry.curvature)
+    v = noise_variance_factor(cfg.diffusion.angular_noise)
     rows = []
     for idx in HE.batches(examples, np.arange(len(examples)), cfg.denoiser.batch_max_nodes):
         lat = batch_latents(model, examples, idx, parts, base, device, with_target=True)
         for j, i in enumerate(idx):
             sl = slice(lat.offsets[j], lat.offsets[j + 1])
             ex = examples[i].ex
-            sq = ((lat.c0[sl] - lat.x0[sl]) ** 2).mean(dim=1)                # per node
+            sq = (lat.c0[sl] - lat.x0[sl]) ** 2                               # (n, dim)
+            noisy_coord = lat.signs[sl] != 0
             cand = ex.candidates.astype(np.int64)
             other = np.unique(np.where(cand[:, 0] == ex.centre_local, cand[:, 1], cand[:, 0])) if len(cand) \
                 else np.zeros(0, dtype=np.int64)
-            sets = {"centre": sq[[ex.centre_local]], "candidates": sq[torch.as_tensor(other, dtype=torch.long)],
-                    "all": sq}
+            sets = {"centre": torch.as_tensor([ex.centre_local], dtype=torch.long),
+                    "candidates": torch.as_tensor(other, dtype=torch.long),
+                    "all": torch.arange(sq.shape[0])}
             row = {"rule": rule, **describe(examples[i]), "covered": int((ex.label == 1).sum()),
                    "max_abs_c0": float(lat.c0[sl].abs().max()),
                    "share_abs_c0_above_1": float((lat.c0[sl].abs() > 1).float().mean()),
-                   "degenerate_std": lat.degenerate[j]}
-            for name, values in sets.items():
-                d = float(values.mean()) if values.numel() else float("nan")
-                row[f"mean_sq_condition_minus_target_{name}"] = d
+                   "degenerate_std": lat.degenerate[j], "noise": cfg.diffusion.angular_noise}
+            for name, nodes in sets.items():
+                d, has = sq[nodes], noisy_coord[nodes]
+                nan = float("nan")
+                row[f"mean_sq_condition_minus_target_{name}"] = float(d.mean()) if d.numel() else nan
+                row[f"zero_noise_share_{name}"] = float((~has).float().mean()) if d.numel() else nan
+                on = float(d[has].mean()) if bool(has.any()) else nan
+                off = float(d[~has].mean()) if bool((~has).any()) else nan
                 for ts in cfg.sampling.t_stars:
-                    row[f"start_gap_{name}_t{ts}"] = float(schedule.signal[ts] ** 2 * d / schedule.noise[ts] ** 2) \
-                        if schedule.noise[ts] > 0 else float("inf")
+                    a2, s2 = schedule.signal[ts] ** 2, schedule.noise[ts] ** 2
+                    row[f"offset_ratio_{name}_t{ts}"] = a2 * on / (s2 * v) if s2 > 0 else float("inf")
+                    row[f"offset_zero_noise_{name}_t{ts}"] = a2 * off
             rows.append(row)
     return rows
 
