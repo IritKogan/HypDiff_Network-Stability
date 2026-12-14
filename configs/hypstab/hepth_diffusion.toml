@@ -1,0 +1,49 @@
+# hypstab - HepTh CONDITIONAL DIFFUSION PILOT (students + second chat 2026-12-14). Train + validation only, never test.
+# Data, split, windows, damages, neighbourhoods, features and the frozen encoder come from an ENCODER RUN
+# (--encoder-run DIR: its config.toml + encoder.pt); this file holds only the diffusion pilot. Every key is required,
+# unknown keys are rejected; both resolved files are saved with every run.
+# Source tags: [students], [second chat], [Claude], [paper] HypDiff, [NO SOURCE].
+
+[communities]
+# K-means on the CONDITION encoding only; k = min(rule k, distinct points) [second chat 2026-12-14]
+rules = ["fixed", "per_size_capped"]     # both compared in the pilot; chosen by validation recovery
+fixed_k = 3                              # upstream HypDiff graph collections
+per_size = 20
+cap = 20
+chunk_size = 1024
+max_iter = 300                           # [students + second chat 2026-12-14] largest validation neighbourhood
+                                         # (8,723 nodes, k = 20) did not converge in 100 iterations, converged after
+                                         # 180; 23 % of its nodes changed community (ARI 0.60). ONE case checked.
+frechet_steps = 100                      # hyperbolic_kmeans default
+frechet_tol = 1e-9                       # hyperbolic_kmeans default
+seed = 20261215
+accept_failures = false                  # false = stop at a partition that did not converge or has an empty community
+                                         # (details in community_failure.json); set true ONLY after checking it, then
+                                         # --resume (this key changes no partition and may differ on resume)
+
+[diffusion]
+timesteps = 1000                         # [paper]
+radial_delta = 0.4                       # [paper]
+angular_noise = "folded"                 # [paper] App. C.1
+
+[denoiser]
+width = 256                              # [Claude] [NO SOURCE]
+layers = 4                               # [Claude] [NO SOURCE]
+output = "residual"                      # [Claude] x0_hat = c0 + f(...), zero-initialised: the untrained model returns
+                                         # the condition (the target differs from it only near the removed edges)
+learning_rate = 0.001                    # as the collection denoisers
+max_epochs = 200                         # [NO SOURCE]
+patience = 20                            # epochs without a lower validation x0 loss [NO SOURCE]
+batch_max_nodes = 60000                  # as encoder_training.batch_max_nodes
+grad_clip_norm = 10.0                    # as the encoder
+seed = 20261219
+
+[examples]
+train_max_centres_per_damage = 30        # pilot size (encoder run: 100) [NO SOURCE]; K-means cost ~2 min at 8,723 nodes
+val_max_centres_per_damage = 30          # [NO SOURCE]
+
+[sampling]
+t_stars = [100, 300, 600]                # [NO SOURCE] pilot grid; a_999 ~ 0.39 at T = 1000, delta = 0.4
+clip_options = [false, true]             # [second chat 2026-12-14] clip x0_hat to [-1, 1] on vs off
+noise_seed = 20261220
+selection_level = 0.3                    # [students] the primary level, as the encoder's early stopping

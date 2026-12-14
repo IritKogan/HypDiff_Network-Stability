@@ -1,0 +1,708 @@
+"""HepTh pilot: CONDITIONAL latent diffusion on top of the frozen recovery encoder (students + second chat 2026-12-14).
+
+One example = one centre in one damaged window (hepth_encoder.Example: the same examples, damages, candidates, labels
+and k as the encoder pilot). The encoder (an encoder run's encoder.pt, e.g. the common-neighbour encoder) is FROZEN.
+
+LATENTS of one example, for one community rule (HypDiff construction, latents from the DAMAGED graph only):
+    h_c = encoder(features, visible edges)                               condition points (ball)
+    h_t = encoder(features, visible edges + the centre's removed citations INSIDE the neighbourhood)
+                                                                         target points; SAME features (computed from
+                                                                         the visible graph once), training only
+    K-means on h_c only: k = min(rule k, number of DISTINCT points of h_c); centres mu, labels
+    v_c = logmap_mu(h_c), v_t = logmap_mu(h_t)                           tangent at the node's community centre
+    mean, std = ONE scalar mean / std of v_c over all nodes and coordinates (as HypDiff; condition only)
+    c0 = (v_c - mean) / std  (condition),  x0 = (v_t - mean) / std  (target)
+    signs = sgn(logmap0(mu))[labels]                                     folded angular noise direction
+If std <= DEGENERATE_STD (every condition point on its centre) std is set to 1 (no division blow-up), recorded.
+
+TRAINING (one denoiser per community rule): x_t = a_t x0 + s_t |e| signs (paper Eq. 5-6, T / delta from the config,
+one t per example), prediction f(x_t, c0, t | visible edges) of x0, MSE over all real nodes and coordinates (x0 loss,
+paper Eq. 8). Examples WITHOUT candidates are skipped in training (counted); they stay in the evaluation (k = 0, all
+their removed citations count as not recovered). The denoiser sees only the visible graph; the removed citations
+appear only in the target x0 of TRAINING windows (validation targets are used only for the early-stopping loss and
+the labelled oracle diagnostic). Early stopping on the validation x0 loss at the primary level (fixed t and noise).
+
+SAMPLING (repair): start from the CONDITION, x_{t*} = a_{t*} c0 + s_{t*} |e| signs (noise seeded per example; the same
+noise for every method / clip setting -> paired), deterministic DDIM steps t*, ..., 0 (as collection/repair.py), clip
+x0_hat to [-1, 1] if chosen, decode the final x0_hat: points = expmap_mu(x0_hat * std + mean); score = Fermi-Dirac
+logit of the frozen decoder on the centre's candidates; add k = min(m, candidates) pairs (hepth_encoder.evaluate).
+Noise-only twin: the same chain with x0_hat = x_t / a_t (no network).
+
+COMMUNITY CACHE: a partition is stored under a key = SHA-256 of everything it depends on (encoder file hash, feature
+and eigensolver settings, community settings incl. max_iter / seed / chunk size, the example's identity AND the bytes
+of its nodes, visible edges and features) -> another example, another damage, another encoder or other K-means
+settings can never read it. A partition that did not converge or has an empty community is stored FLAGGED and is
+used only when communities.accept_failures = true; otherwise the run stops with the example's details
+(community_failure.json) and can be resumed after the check.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import time
+from dataclasses import dataclass, fields
+from pathlib import Path
+import tomllib
+from typing import Any
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+
+from hypstab.collection import hepth as H
+from hypstab.collection import hepth_encoder as HE
+from hypstab.collection.diffusion import DEGENERATE_STD
+from hypstab.config import ConfigError, _build, _toml_value, config_to_dict
+from hypstab.diffusion.denoiser import GraphConv
+from hypstab.diffusion.schedule import DiffusionSchedule
+from hypstab.geometry import get_geometry
+from hypstab.models.hgcn import normalized_adjacency
+from hypstab.models.kmeans import hyperbolic_kmeans
+
+T_STREAM = 31
+NOISE_STREAM = 32
+VAL_STREAM = 33
+SAMPLE_STREAM = 34
+COMMUNITY_STREAM = 35
+
+
+# --------------------------------------------------------------------------- config
+
+
+@dataclass(frozen=True)
+class PilotCommunitiesSection:
+    rules: tuple[str, ...]
+    fixed_k: int
+    per_size: int
+    cap: int
+    chunk_size: int
+    max_iter: int
+    frechet_steps: int
+    frechet_tol: float
+    seed: int
+    accept_failures: bool       # false: stop at a non-converged / empty-community partition (resume after the check)
+
+    def validate(self) -> None:
+        if not self.rules or any(r not in H.COMMUNITY_RULES for r in self.rules) or len(set(self.rules)) != len(self.rules):
+            raise ConfigError(f"communities.rules must be distinct values from {H.COMMUNITY_RULES}")
+        if min(self.fixed_k, self.per_size, self.cap, self.chunk_size, self.max_iter, self.frechet_steps) < 1:
+            raise ConfigError("communities: fixed_k, per_size, cap, chunk_size, max_iter, frechet_steps >= 1")
+        if self.seed < 0 or not self.frechet_tol > 0:
+            raise ConfigError("communities: seed >= 0, frechet_tol > 0")
+
+    def settings(self) -> dict:
+        """What a partition depends on (cache key); accept_failures changes no partition and is left out."""
+        return {k: v for k, v in config_to_dict(self).items() if k not in ("rules", "accept_failures")}
+
+
+@dataclass(frozen=True)
+class PilotDiffusionSection:
+    timesteps: int
+    radial_delta: float
+    angular_noise: str
+
+    def validate(self) -> None:
+        if self.timesteps < 2 or self.radial_delta < 0 or self.angular_noise not in ("folded", "gaussian"):
+            raise ConfigError("diffusion: timesteps >= 2, radial_delta >= 0, angular_noise folded / gaussian")
+
+
+@dataclass(frozen=True)
+class PilotDenoiserSection:
+    width: int
+    layers: int
+    output: str                 # "residual": x0_hat = c0 + f(...);  "direct": x0_hat = f(...)
+    learning_rate: float
+    max_epochs: int
+    patience: int
+    batch_max_nodes: int
+    grad_clip_norm: float
+    seed: int
+
+    def validate(self) -> None:
+        if self.output not in ("residual", "direct"):
+            raise ConfigError("denoiser.output must be residual or direct")
+        if min(self.width, self.layers, self.max_epochs, self.patience, self.batch_max_nodes) < 1:
+            raise ConfigError("denoiser: width, layers, max_epochs, patience, batch_max_nodes >= 1")
+        if not self.learning_rate > 0 or self.grad_clip_norm < 0 or self.seed < 0:
+            raise ConfigError("denoiser: learning_rate > 0, grad_clip_norm >= 0, seed >= 0")
+
+
+@dataclass(frozen=True)
+class PilotExamplesSection:
+    train_max_centres_per_damage: int     # <= encoder_training.max_centres_per_damage (pilot size)
+    val_max_centres_per_damage: int
+
+    def validate(self) -> None:
+        if min(self.train_max_centres_per_damage, self.val_max_centres_per_damage) < 1:
+            raise ConfigError("examples: centres per damage >= 1")
+
+
+@dataclass(frozen=True)
+class PilotSamplingSection:
+    t_stars: tuple[int, ...]
+    clip_options: tuple[bool, ...]
+    noise_seed: int
+    selection_level: float          # the setting with the best mean-over-attacks validation recovery at this level
+
+    def validate(self) -> None:
+        if not self.t_stars or min(self.t_stars) < 0 or len(set(self.t_stars)) != len(self.t_stars):
+            raise ConfigError("sampling.t_stars: distinct, >= 0")
+        if not self.clip_options or len(set(self.clip_options)) != len(self.clip_options):
+            raise ConfigError("sampling.clip_options: distinct booleans")
+        if self.noise_seed < 0:
+            raise ConfigError("sampling.noise_seed >= 0")
+
+
+@dataclass(frozen=True)
+class DiffusionPilotConfig:
+    communities: PilotCommunitiesSection
+    diffusion: PilotDiffusionSection
+    denoiser: PilotDenoiserSection
+    examples: PilotExamplesSection
+    sampling: PilotSamplingSection
+
+    def validate(self) -> None:
+        for f in fields(self):
+            getattr(self, f.name).validate()
+        if max(self.sampling.t_stars) >= self.diffusion.timesteps:
+            raise ConfigError("sampling.t_stars must be < diffusion.timesteps")
+        schedule_of(self).check_t_star(max(self.sampling.t_stars))
+
+    def check_against(self, base: H.HepthConfig) -> None:
+        """Consistency with the encoder run's config (data, damages, examples come from there)."""
+        if self.sampling.selection_level not in base.encoder_training.report_levels:
+            raise ConfigError("sampling.selection_level must be one of encoder_training.report_levels")
+        if self.examples.train_max_centres_per_damage > base.encoder_training.max_centres_per_damage or \
+                self.examples.val_max_centres_per_damage > base.encoder_training.val_max_centres_per_damage:
+            raise ConfigError("examples: centres per damage cannot exceed the encoder run's")
+
+
+def pilot_config_from_dict(raw: dict[str, Any]) -> DiffusionPilotConfig:
+    config = _build(DiffusionPilotConfig, raw, prefix="")
+    config.validate()
+    return config
+
+
+def load_pilot_config(path: str | Path) -> DiffusionPilotConfig:
+    return pilot_config_from_dict(tomllib.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def pilot_config_to_toml(config: DiffusionPilotConfig) -> str:
+    lines: list[str] = []
+    for section, table in config_to_dict(config).items():
+        if lines:
+            lines.append("")
+        lines.append(f"[{section}]")
+        for key, value in table.items():
+            lines.append(f"{key} = {_toml_value(value)}")
+    return "\n".join(lines) + "\n"
+
+
+def schedule_of(config: DiffusionPilotConfig, curvature: float = 1.0) -> DiffusionSchedule:
+    return DiffusionSchedule(config.diffusion.timesteps, config.diffusion.radial_delta, curvature)
+
+
+# --------------------------------------------------------------------------- encoding
+
+
+def edges_of(e: HE.Example, with_removed: bool) -> np.ndarray:
+    """Local edges of the example: visible ones, plus (target only) the centre's removed citations inside it."""
+    edges = e.ex.edges.astype(np.int64)
+    if with_removed:
+        edges = np.concatenate([edges, e.ex.candidates[e.ex.label == 1].astype(np.int64)])
+    return edges
+
+
+@torch.no_grad()
+def encode_examples(model, examples: list[HE.Example], idx: list[int], base: H.HepthConfig, device,
+                    with_removed: bool = False) -> tuple[Tensor, np.ndarray]:
+    """Block-diagonal encoding of several examples (frozen encoder, no sign augmentation)."""
+    sizes = [len(examples[i].ex.nodes) for i in idx]
+    offsets = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
+    edges = np.concatenate([edges_of(examples[i], with_removed) + offsets[j] for j, i in enumerate(idx)])
+    adj = normalized_adjacency(int(offsets[-1]), edges, device, base.encoder.adjacency_norm)
+    feats = torch.cat([examples[i].features for i in idx]).to(device)
+    return model.encode(feats, adj), offsets
+
+
+def visible_block_adjacency(examples: list[HE.Example], idx: list[int], offsets: np.ndarray, device) -> Tensor:
+    """D^-1/2 (A + I) D^-1/2 of the VISIBLE edges of the batch (the denoiser's graph)."""
+    edges = np.concatenate([edges_of(examples[i], False) + offsets[j] for j, i in enumerate(idx)])
+    return normalized_adjacency(int(offsets[-1]), edges, device, "symmetric")
+
+
+# --------------------------------------------------------------------------- communities
+
+
+@dataclass
+class Partition:
+    labels: np.ndarray          # (n,) int64
+    centres: np.ndarray         # (k, dim) float64, inside the ball
+    k_rule: int
+    distinct_points: int
+    k: int
+    seed: int
+    iterations: int
+    converged: bool
+    sizes: np.ndarray           # (k,) nodes per community
+    seconds: float
+
+    @property
+    def empty(self) -> int:
+        return int((self.sizes == 0).sum())
+
+    @property
+    def ok(self) -> bool:
+        return self.converged and self.empty == 0
+
+
+def distinct_points(points: Tensor) -> int:
+    return int(torch.unique(points.detach().to(torch.float64).cpu(), dim=0).shape[0])
+
+
+def community_k(node_count: int, distinct: int, rule: str, section: PilotCommunitiesSection) -> int:
+    """k = min(rule k, distinct points): never more centres than distinct points (identical points exist in
+    neighbourhoods of every size; community_check 2026-12-14: 8,723 nodes -> 8,659 distinct points)."""
+    return max(1, min(H.community_count(node_count, rule, section), distinct))
+
+
+def community_seed(section: PilotCommunitiesSection, rule: str, e: HE.Example) -> int:
+    return int(np.random.SeedSequence([section.seed, COMMUNITY_STREAM, H.COMMUNITY_RULES.index(rule), e.window,
+                                       H.ATTACKS.index(e.attack), e.series, int(round(e.level * 1000)),
+                                       int(e.ex.centre)]).generate_state(1)[0])
+
+
+def partition(points: Tensor, rule: str, section: PilotCommunitiesSection, seed: int, curvature: float) -> Partition:
+    started = time.time()
+    x = points.detach().to(torch.float64).cpu()
+    n, distinct = x.shape[0], distinct_points(x)
+    k_rule = H.community_count(n, rule, section)
+    k = community_k(n, distinct, rule, section)
+    result = hyperbolic_kmeans(x, k, curvature, seed, section.max_iter, section.frechet_steps, section.frechet_tol,
+                               chunk_size=section.chunk_size)
+    labels = result.labels.numpy().astype(np.int64)
+    return Partition(labels, result.centers.numpy().astype(np.float64), k_rule, distinct, k, seed, result.iterations,
+                     bool(result.converged), np.bincount(labels, minlength=k), time.time() - started)
+
+
+def array_sha(*arrays) -> str:
+    h = hashlib.sha256()
+    for a in arrays:
+        a = np.ascontiguousarray(np.asarray(a))
+        h.update(str((a.dtype.str, a.shape)).encode())
+        h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def cache_key(e: HE.Example, rule: str, section: PilotCommunitiesSection, base: H.HepthConfig, encoder_sha: str) -> str:
+    """Everything a partition depends on. The example's own arrays are part of the key, so a partition can only be
+    read back for exactly this neighbourhood, damage and features."""
+    ident = {"encoder_sha256": encoder_sha, "rule": rule, "communities": section.settings(),
+             "features": config_to_dict(base.features), "eigensolver": config_to_dict(base.eigensolver),
+             "geometry": config_to_dict(base.geometry), "damage": config_to_dict(base.damage),
+             "radius": base.neighbourhood.radius, "window": e.window, "attack": e.attack, "series": e.series,
+             "level": e.level, "centre": int(e.ex.centre),
+             "arrays": array_sha(e.ex.nodes, e.ex.edges.astype(np.int64), e.features.numpy())}
+    return hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()
+
+
+class CommunityCache:
+    """Partitions by cache key, saved atomically to one file per rule (dict key -> plain arrays)."""
+
+    def __init__(self, path: Path | None):
+        self.path = None if path is None else Path(path)
+        self.entries: dict[str, dict] = {}
+        if self.path is not None and self.path.exists():
+            self.entries = torch.load(self.path, map_location="cpu", weights_only=False)
+
+    def get(self, key: str) -> Partition | None:
+        entry = self.entries.get(key)
+        return None if entry is None else Partition(**entry)
+
+    def put(self, key: str, p: Partition) -> None:
+        self.entries[key] = {f.name: getattr(p, f.name) for f in fields(p)}
+
+    def save(self) -> None:
+        if self.path is None:
+            return
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        torch.save(self.entries, tmp)
+        tmp.replace(self.path)
+
+
+class CommunityFailure(RuntimeError):
+    def __init__(self, details: dict):
+        super().__init__(f"K-means: {details['problem']} ({details})")
+        self.details = details
+
+
+def describe(e: HE.Example) -> dict:
+    return {"window": e.window, "attack": e.attack, "series": e.series, "level": e.level, "centre": int(e.ex.centre),
+            "nodes": int(len(e.ex.nodes)), "candidates": int(len(e.ex.candidates))}
+
+
+def ensure_partitions(model, examples: list[HE.Example], rule: str, cfg: DiffusionPilotConfig, base: H.HepthConfig,
+                      encoder_sha: str, cache: CommunityCache, device, log=print, save_every: int = 200,
+                      records: list | None = None) -> list[Partition]:
+    """The partition of every example (cached ones are read back). Stops with CommunityFailure at a partition that
+    did not converge or has an empty community unless communities.accept_failures; the flagged partition is cached
+    first, so a resume after the check does not recompute it."""
+    sec = cfg.communities
+    out: list[Partition | None] = [None] * len(examples)
+    keys = [cache_key(e, rule, sec, base, encoder_sha) for e in examples]
+    todo = [i for i, k in enumerate(keys) if cache.get(k) is None]
+    started, new = time.time(), 0
+    for idx in HE.batches(examples, np.array(todo, dtype=np.int64), base.encoder_training.batch_max_nodes):
+        points, offsets = encode_examples(model, examples, idx, base, device)
+        for j, i in enumerate(idx):
+            p = partition(points[offsets[j]:offsets[j + 1]], rule, sec, community_seed(sec, rule, examples[i]),
+                          base.geometry.curvature)
+            cache.put(keys[i], p)
+            new += 1
+            if new % save_every == 0:
+                cache.save()
+                log(f"[communities {rule}] {new}/{len(todo)} new partitions, {time.time() - started:.0f} s")
+    cache.save()
+    if todo:
+        log(f"[communities {rule}] {len(todo)} new, {len(examples) - len(todo)} from the cache, "
+            f"{time.time() - started:.0f} s")
+    for i, k in enumerate(keys):
+        p = cache.get(k)
+        if records is not None:
+            records.append({"rule": rule, **describe(examples[i]), "k_rule": p.k_rule,
+                            "distinct_points": p.distinct_points, "k": p.k, "seed": p.seed,
+                            "iterations": p.iterations, "converged": p.converged, "empty_communities": p.empty,
+                            "smallest_community": int(p.sizes.min()), "largest_community": int(p.sizes.max()),
+                            "seconds": p.seconds, "cache_key": k})
+        if not p.ok and not sec.accept_failures:
+            problem = "did not converge" if not p.converged else "empty community"
+            raise CommunityFailure({"problem": problem, "rule": rule, **describe(examples[i]), "k": p.k,
+                                    "k_rule": p.k_rule, "distinct_points": p.distinct_points, "seed": p.seed,
+                                    "iterations": p.iterations, "max_iter": sec.max_iter,
+                                    "sizes": p.sizes.tolist(), "cache_key": k})
+        out[i] = p
+    return out
+
+
+# --------------------------------------------------------------------------- latents
+
+
+@dataclass
+class BatchLatents:
+    c0: Tensor              # (N, dim) condition
+    x0: Tensor | None       # (N, dim) target (None when not asked)
+    signs: Tensor           # (N, dim)
+    node_centres: Tensor    # (N, dim)
+    mean: Tensor            # (N, 1)
+    std: Tensor             # (N, 1)
+    offsets: np.ndarray
+    degenerate: list[bool]
+
+
+def batch_latents(model, examples, idx, parts: list[Partition], base: H.HepthConfig, device,
+                  with_target: bool) -> BatchLatents:
+    geo = get_geometry(base.geometry.manifold)
+    c = base.geometry.curvature
+    h_c, offsets = encode_examples(model, examples, idx, base, device)
+    h_t = encode_examples(model, examples, idx, base, device, with_removed=True)[0] if with_target else None
+    c0s, x0s, signs, centres, means, stds, degenerate = [], [], [], [], [], [], []
+    for j, i in enumerate(idx):
+        sl = slice(offsets[j], offsets[j + 1])
+        p = parts[i]
+        mu = torch.as_tensor(p.centres, dtype=h_c.dtype, device=device)
+        lab = torch.as_tensor(p.labels, device=device)
+        node_mu = mu[lab]
+        v_c = geo.logmap(node_mu, h_c[sl], c)
+        mean, std = v_c.mean(), v_c.std() if v_c.numel() > 1 else torch.zeros((), device=device)
+        deg = bool(not torch.isfinite(std) or std <= DEGENERATE_STD)
+        if deg:
+            std = torch.ones_like(mean)
+        c0s.append((v_c - mean) / std)
+        if with_target:
+            x0s.append((geo.logmap(node_mu, h_t[sl], c) - mean) / std)
+        signs.append(torch.sign(geo.logmap0(mu, c))[lab])
+        centres.append(node_mu)
+        means.append(mean.expand(sl.stop - sl.start, 1))
+        stds.append(std.expand(sl.stop - sl.start, 1))
+        degenerate.append(deg)
+    out = BatchLatents(torch.cat(c0s), torch.cat(x0s) if with_target else None, torch.cat(signs), torch.cat(centres),
+                       torch.cat(means), torch.cat(stds), offsets, degenerate)
+    for name in ("c0", "x0"):
+        t = getattr(out, name)
+        if t is not None and not torch.isfinite(t).all():
+            raise ValueError(f"non-finite {name} latents")
+    return out
+
+
+def to_ball(x0: Tensor, lat: BatchLatents, base: H.HepthConfig) -> Tensor:
+    geo = get_geometry(base.geometry.manifold)
+    return geo.expmap(lat.node_centres, x0 * lat.std + lat.mean, base.geometry.curvature)
+
+
+# --------------------------------------------------------------------------- denoiser
+
+
+class ConditionalGCNDenoiser(nn.Module):
+    """f(x_t, c0, t | visible graph) -> x0. Input [x_t, c0] per node + a time embedding; residual pre-norm graph
+    convolutions over the VISIBLE edges (as collection.diffusion.GCNDenoiser); output "residual" = c0 + f (zero-init
+    output layer, so the untrained model returns the condition) or "direct" = f."""
+
+    def __init__(self, dim: int, width: int, layers: int, output: str):
+        super().__init__()
+        self.output_mode = output
+        self.input = nn.Linear(2 * dim, width)
+        self.time = nn.Sequential(nn.Linear(1, width), nn.GELU(), nn.Linear(width, width))
+        self.norms = nn.ModuleList(nn.LayerNorm(width) for _ in range(layers))
+        self.convs = nn.ModuleList(GraphConv(width, width) for _ in range(layers))
+        self.output = nn.Linear(width, dim)
+        if output == "residual":
+            nn.init.zeros_(self.output.weight)
+            nn.init.zeros_(self.output.bias)
+
+    def forward(self, x_t: Tensor, c0: Tensor, t_node: Tensor, adjacency: Tensor) -> Tensor:
+        h = self.input(torch.cat([x_t, c0], dim=-1)) + self.time(t_node.reshape(-1, 1).to(x_t.dtype))
+        for norm, conv in zip(self.norms, self.convs):
+            h = h + F.gelu(conv(norm(h), adjacency))
+        out = self.output(h)
+        return c0 + out if self.output_mode == "residual" else out
+
+
+def build_denoiser(dim: int, cfg: DiffusionPilotConfig) -> ConditionalGCNDenoiser:
+    d = cfg.denoiser
+    return ConditionalGCNDenoiser(dim, d.width, d.layers, d.output)
+
+
+def per_node(values: np.ndarray, offsets: np.ndarray) -> np.ndarray:
+    return np.repeat(values, np.diff(offsets))
+
+
+def folded(shape, signs: Tensor, generator: torch.Generator, mode: str) -> Tensor:
+    e = torch.randn(shape, generator=generator, dtype=torch.float32).to(signs.device, signs.dtype)
+    return (e.abs() if mode == "folded" else e) * signs
+
+
+def noisy(lat: BatchLatents, t: np.ndarray, schedule: DiffusionSchedule, generator, mode) -> tuple[Tensor, Tensor]:
+    """x_t of the target and the per-node t / T."""
+    t_node = torch.as_tensor(per_node(t, lat.offsets), device=lat.x0.device)
+    a, s = schedule.coefficients(t_node, lat.x0.dtype)
+    x_t = a * lat.x0 + s * folded(lat.x0.shape, lat.signs, generator, mode)
+    return x_t, t_node.to(lat.x0.dtype) / schedule.timesteps
+
+
+def diffusion_loss(denoiser, model, examples, idx, parts, cfg, base, schedule, t_rng, generator, device) -> Tensor:
+    lat = batch_latents(model, examples, idx, parts, base, device, with_target=True)
+    t = t_rng.integers(0, schedule.timesteps, size=len(idx))
+    x_t, t_norm = noisy(lat, t, schedule, generator, cfg.diffusion.angular_noise)
+    adj = visible_block_adjacency(examples, idx, lat.offsets, device)
+    return F.mse_loss(denoiser(x_t, lat.c0, t_norm, adj), lat.x0)
+
+
+@torch.no_grad()
+def validation_loss(denoiser, model, examples, parts, cfg, base, schedule, device) -> float:
+    """x0 MSE on the validation examples with FIXED t and noise (the same every epoch)."""
+    denoiser.eval()
+    t_rng = np.random.default_rng([cfg.denoiser.seed, VAL_STREAM])
+    generator = torch.Generator().manual_seed(int(np.random.SeedSequence([cfg.denoiser.seed, VAL_STREAM])
+                                                  .generate_state(1)[0]))
+    total, values = 0.0, 0
+    for idx in HE.batches(examples, np.arange(len(examples)), cfg.denoiser.batch_max_nodes):
+        lat = batch_latents(model, examples, idx, parts, base, device, with_target=True)
+        t = t_rng.integers(0, schedule.timesteps, size=len(idx))
+        x_t, t_norm = noisy(lat, t, schedule, generator, cfg.diffusion.angular_noise)
+        adj = visible_block_adjacency(examples, idx, lat.offsets, device)
+        total += float(((denoiser(x_t, lat.c0, t_norm, adj) - lat.x0) ** 2).sum())
+        values += lat.x0.numel()
+    return total / max(values, 1)
+
+
+def _save_atomic(obj, path: Path) -> None:
+    tmp = Path(path).with_name(Path(path).name + ".tmp")
+    torch.save(obj, tmp)
+    tmp.replace(path)
+
+
+def train_denoiser(model, train_ex, train_parts, val_ex, val_parts, rule: str, cfg: DiffusionPilotConfig,
+                   base: H.HepthConfig, device, log=print, checkpoint_path=None, resume: bool = False):
+    """One denoiser for one community rule. Examples without candidates are skipped (counted). Early stopping on
+    the validation x0 loss (lower is better). Checkpoint after every epoch; ``resume`` continues from it."""
+    d = cfg.denoiser
+    schedule = schedule_of(cfg, base.geometry.curvature)
+    code = H.COMMUNITY_RULES.index(rule)
+    torch.manual_seed(int(np.random.SeedSequence([d.seed, code]).generate_state(1)[0]))
+    t_rng = np.random.default_rng([d.seed, T_STREAM, code])
+    order_rng = np.random.default_rng([d.seed, HE.ORDER_STREAM, code])
+    generator = torch.Generator().manual_seed(int(np.random.SeedSequence([d.seed, NOISE_STREAM, code])
+                                                  .generate_state(1)[0]))
+    usable = np.array([i for i, e in enumerate(train_ex) if len(e.ex.candidates)], dtype=np.int64)
+    if not len(usable):
+        raise ValueError("no training example has candidates")
+    denoiser = build_denoiser(base.encoder.dim, cfg).to(device)
+    optimizer = torch.optim.Adam(denoiser.parameters(), lr=d.learning_rate)
+    history, best, best_epoch, best_state, first = [], np.inf, -1, None, 0
+    if resume:
+        state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        denoiser.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        history, best, best_epoch, best_state = state["history"], state["best"], state["best_epoch"], state["best_state"]
+        t_rng.bit_generator.state, order_rng.bit_generator.state = state["t_rng"], state["order_rng"]
+        generator.set_state(state["generator"])
+        torch.set_rng_state(state["torch_rng"])
+        first = state["epoch"] + 1
+        log(f"[denoiser {rule}] resumed after epoch {state['epoch']}")
+    val_loss0 = None
+    for epoch in range(first, d.max_epochs):
+        if best_epoch >= 0 and epoch - best_epoch > d.patience:
+            break
+        denoiser.train()
+        started, losses = time.time(), []
+        for idx in HE.batches(train_ex, order_rng.permutation(usable), d.batch_max_nodes):
+            optimizer.zero_grad()
+            loss = diffusion_loss(denoiser, model, train_ex, idx, train_parts, cfg, base, schedule, t_rng, generator,
+                                  device)
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"non-finite denoiser loss at epoch {epoch}")
+            loss.backward()
+            if d.grad_clip_norm > 0:
+                torch.nn.utils.clip_grad_norm_(denoiser.parameters(), d.grad_clip_norm)
+            optimizer.step()
+            losses.append(float(loss.detach()))
+        val = validation_loss(denoiser, model, val_ex, val_parts, cfg, base, schedule, device)
+        history.append({"epoch": epoch, "train_loss": float(np.mean(losses)), "val_loss": val,
+                        "seconds": time.time() - started})
+        log(f"[denoiser {rule}] epoch {epoch} train {history[-1]['train_loss']:.5f} val {val:.5f} "
+            f"({history[-1]['seconds']:.0f} s)")
+        if val < best:
+            best, best_epoch, best_state = val, epoch, copy.deepcopy(denoiser.state_dict())
+        if checkpoint_path is not None:
+            _save_atomic({"epoch": epoch, "model": denoiser.state_dict(), "optimizer": optimizer.state_dict(),
+                          "history": history, "best": best, "best_epoch": best_epoch, "best_state": best_state,
+                          "t_rng": t_rng.bit_generator.state, "order_rng": order_rng.bit_generator.state,
+                          "generator": generator.get_state(), "torch_rng": torch.get_rng_state()}, checkpoint_path)
+        if epoch - best_epoch >= d.patience:
+            break
+    denoiser.load_state_dict(best_state)
+    denoiser.eval()
+    return denoiser, {"rule": rule, "history": history, "best_epoch": best_epoch, "best_val_loss": best,
+                      "train_examples_used": int(len(usable)),
+                      "train_examples_without_candidates_skipped": int(len(train_ex) - len(usable)),
+                      "train_examples_without_covered_positive": int(sum((e.ex.label == 1).sum() == 0
+                                                                         for e in train_ex)),
+                      "early_stopped": best_epoch + d.patience < d.max_epochs - 1}
+
+
+# --------------------------------------------------------------------------- sampling and scores
+
+
+def sample_seed(cfg: DiffusionPilotConfig, e: HE.Example) -> int:
+    """Start noise of one example: the same for every method, rule, t* and clip setting (paired)."""
+    return int(np.random.SeedSequence([cfg.sampling.noise_seed, SAMPLE_STREAM, e.window, H.ATTACKS.index(e.attack),
+                                       e.series, int(round(e.level * 1000)), int(e.ex.centre)]).generate_state(1)[0])
+
+
+@torch.no_grad()
+def sample_scores(denoiser, model, examples, parts, cfg: DiffusionPilotConfig, base: H.HepthConfig, t_star: int,
+                  clip: bool, device, log=print, label: str = "") -> tuple[list[np.ndarray], list[dict]]:
+    """Fermi-Dirac logits of every example's candidates after the reverse chain from the condition at t_star
+    (denoiser None = the noise-only twin: x0_hat = x_t / a_t). Also per example: max |x0_hat| and the share of
+    clipped coordinates."""
+    schedule = schedule_of(cfg, base.geometry.curvature)
+    schedule.check_t_star(t_star)
+    out: list[np.ndarray | None] = [None] * len(examples)
+    info: list[dict | None] = [None] * len(examples)
+    groups = HE.batches(examples, np.arange(len(examples)), cfg.denoiser.batch_max_nodes)
+    started = time.time()
+    for b, idx in enumerate(groups):
+        lat = batch_latents(model, examples, idx, parts, base, device, with_target=False)
+        noise = torch.cat([folded((len(examples[i].ex.nodes), lat.c0.shape[1]),
+                                  lat.signs[lat.offsets[j]:lat.offsets[j + 1]],
+                                  torch.Generator().manual_seed(sample_seed(cfg, examples[i])),
+                                  cfg.diffusion.angular_noise) for j, i in enumerate(idx)])
+        n = lat.c0.shape[0]
+        adj = visible_block_adjacency(examples, idx, lat.offsets, device) if denoiser is not None else None
+        t = torch.full((n,), t_star, device=device, dtype=torch.long)
+        a, s = schedule.coefficients(t, lat.c0.dtype)
+        x_t = a * lat.c0 + s * noise
+        x0_hat = x_t
+        for step in range(t_star, -1, -1):
+            t = torch.full((n,), step, device=device, dtype=torch.long)
+            a, s = schedule.coefficients(t, x_t.dtype)
+            x0_hat = denoiser(x_t, lat.c0, t.to(x_t.dtype) / schedule.timesteps, adj) if denoiser is not None \
+                else x_t / a
+            raw = x0_hat
+            if clip:
+                x0_hat = x0_hat.clamp(-1.0, 1.0)
+            if step > 0:
+                a_prev, s_prev = schedule.coefficients(t - 1, x_t.dtype)
+                x_t = a_prev * x0_hat + s_prev * (x_t - a * x0_hat) / s
+        points = to_ball(x0_hat, lat, base)
+        for j, i in enumerate(idx):
+            pairs = torch.as_tensor(examples[i].ex.candidates.astype(np.int64) + lat.offsets[j], device=device)
+            out[i] = model.edge_logits(points, pairs).cpu().numpy().astype(np.float64) if len(pairs) \
+                else np.zeros(0)
+            sl = slice(lat.offsets[j], lat.offsets[j + 1])
+            info[i] = {"max_abs_x0_hat_final": float(raw[sl].abs().max()),
+                       "clipped_share_final": float((raw[sl].abs() > 1).float().mean()),
+                       "degenerate_std": lat.degenerate[j]}
+        if (b + 1) % 20 == 0 or b + 1 == len(groups):
+            log(f"[sample {label}] batch {b + 1}/{len(groups)}, {time.time() - started:.0f} s")
+    return out, info
+
+
+@torch.no_grad()
+def oracle_scores(model, examples, base: H.HepthConfig, device, max_nodes: int) -> list[np.ndarray]:
+    """DIAGNOSTIC that USES THE HIDDEN EDGES: logits of the encoding of the target graph (visible + the centre's
+    removed citations). What decoding the diffusion's training target would give: an upper reference, never a
+    method."""
+    out: list[np.ndarray | None] = [None] * len(examples)
+    for idx in HE.batches(examples, np.arange(len(examples)), max_nodes):
+        points, offsets = encode_examples(model, examples, idx, base, device, with_removed=True)
+        for j, i in enumerate(idx):
+            pairs = torch.as_tensor(examples[i].ex.candidates.astype(np.int64) + offsets[j], device=device)
+            out[i] = model.edge_logits(points, pairs).cpu().numpy().astype(np.float64) if len(pairs) \
+                else np.zeros(0)
+    return out
+
+
+@torch.no_grad()
+def start_gap(model, examples, parts, rule: str, cfg: DiffusionPilotConfig, base: H.HepthConfig, device) -> list[dict]:
+    """Per example: d = mean (c0 - x0)^2 (condition vs target latent) and, per t*, the start gap
+    a_{t*}^2 d / s_{t*}^2 = squared offset between where sampling starts and where training puts x_{t*}, in units of
+    the noise variance (<< 1: the start is inside the training distribution). Also max |c0| and the share of
+    condition coordinates beyond 1 (what clip would cut). Uses the hidden edges: diagnostic only."""
+    schedule = schedule_of(cfg, base.geometry.curvature)
+    rows = []
+    for idx in HE.batches(examples, np.arange(len(examples)), cfg.denoiser.batch_max_nodes):
+        lat = batch_latents(model, examples, idx, parts, base, device, with_target=True)
+        for j, i in enumerate(idx):
+            sl = slice(lat.offsets[j], lat.offsets[j + 1])
+            d = float(((lat.c0[sl] - lat.x0[sl]) ** 2).mean())
+            row = {"rule": rule, **describe(examples[i]), "covered": int((examples[i].ex.label == 1).sum()),
+                   "mean_sq_condition_minus_target": d, "max_abs_c0": float(lat.c0[sl].abs().max()),
+                   "share_abs_c0_above_1": float((lat.c0[sl].abs() > 1).float().mean()),
+                   "degenerate_std": lat.degenerate[j]}
+            for ts in cfg.sampling.t_stars:
+                row[f"start_gap_t{ts}"] = float(schedule.signal[ts] ** 2 * d / schedule.noise[ts] ** 2) \
+                    if schedule.noise[ts] > 0 else float("inf")
+            rows.append(row)
+    return rows
+
+
+def setting_name(kind: str, rule: str, t_star: int, clip: bool) -> str:
+    return f"{kind}|{rule}|t{t_star}|clip{int(clip)}"
+
+
+def select_setting(rows: list[dict], kinds_prefix: str, level: float) -> tuple[str, dict]:
+    """The diffusion setting with the best validation recovery at ``level``, averaged over attacks (pooled expected
+    hits / removed citations per attack). Ties: the first in sorted order. Returns (name, scores of all)."""
+    scores = {}
+    for method in sorted({r["method"] for r in rows if r["method"].startswith(kinds_prefix)}):
+        per_attack = []
+        for attack in sorted({r["attack"] for r in rows}):
+            sel = [r for r in rows if r["method"] == method and r["attack"] == attack and r["level"] == level]
+            per_attack.append(sum(r["expected_hits"] for r in sel) / max(sum(r["m"] for r in sel), 1))
+        scores[method] = float(np.mean(per_attack))
+    best = max(scores, key=lambda k: (scores[k], -sorted(scores).index(k)))
+    return best, scores
