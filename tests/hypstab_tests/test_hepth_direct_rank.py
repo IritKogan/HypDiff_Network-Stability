@@ -18,7 +18,7 @@ from tests.hypstab_tests.test_hepth_diffusion import PILOT, SCRIPT, _run, parts_
 from tests.hypstab_tests.test_hepth_encoder import CONFIG, _write_synthetic
 
 DIRECT, RANK = PILOT.with_name("hepth_direct.toml"), PILOT.with_name("hepth_direct_rank.toml")
-MODEL = {"kind": "direct", "direct_t": 999, "loss": "candidate_ranking"}
+MODEL = {"kind": "direct", "direct_t": 999, "loss": "candidate_ranking", "mse_weight": 0.0}
 QUIET = lambda m: None                                                          # noqa: E731
 
 
@@ -171,7 +171,8 @@ def test_script_compares_with_the_mse_run_on_the_same_examples(tmp_path):
     # a run saved before model.loss / examples.evaluate_train existed (e4ad29f) is accepted
     saved = (mse / "config_diffusion.toml").read_text()
     (mse / "config_diffusion.toml").write_text("\n".join(
-        line for line in saved.splitlines() if not line.startswith(("loss =", "evaluate_train ="))))
+        line for line in saved.splitlines() if not line.startswith(("loss =", "mse_weight =", "max_recovery_drop =",
+                                                                  "mse_weight_candidates =", "evaluate_train ="))))
     ref = ("--reference-run", str(mse))
     refused = _run(SCRIPT, args(RANK, tmp_path / "no", *ref, "--set", "denoiser.layers=3"))
     assert refused.returncode != 0 and "[denoiser] differs" in refused.stderr
@@ -194,7 +195,7 @@ def test_script_compares_with_the_mse_run_on_the_same_examples(tmp_path):
     for group in ("validation", "holdout", "train"):
         assert {f"{r} minus encoder", f"{r} minus {m}", f"{r} minus adamic_adar", f"{m} minus adamic_adar",
                 f"{m} minus encoder"} <= set(summary["paired_bootstrap"][group])
-    assert summary["reference_run"]["commit"] and summary["results_train"]
+    assert summary["reference_runs"]["direct_mse"]["commit"] and summary["results_train"]
     assert set(summary["training"]["fixed"]["ranking_examples"]["train"]) == {
         "used", "without_candidates", "without_covered_positive", "without_negative"}
     (rank / "summary.json").unlink()

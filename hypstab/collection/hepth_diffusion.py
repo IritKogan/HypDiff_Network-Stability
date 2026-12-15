@@ -45,6 +45,13 @@ validation ranking loss at the primary level (x0 MSE and recovery are reported o
 -> (log(e + 1) - 1 + log 2) / 2 = 0.50320. Compared with the x0-MSE direct model, the epoch criterion and the set of
 training examples in the loss differ too, so a difference is not due to the loss alone.
 
+COMBINED LOSS (model.loss = "ranking_plus_mse", direct model only; second chat 2026-12-15 - an EXPERIMENT HYPOTHESIS, not
+a proven need): batch loss = ranking loss (exactly as above) + model.mse_weight * x0 MSE (mean over the same examples'
+nodes and coordinates, as the x0_mse model). Same examples as the ranking loss, in training AND in validation: best
+epoch = lowest val_combined_loss = val_rank_loss + mse_weight * val_mse_rankable, both over the rankable validation
+examples at the primary level. Both parts and the total are recorded every epoch; val_loss_all stays the x0 MSE over ALL
+of those validation examples, reported only. Choosing the weight: select_mse_weight (validation only).
+
 COMMUNITY CACHE: a partition is stored under a key = SHA-256 of everything it depends on (encoder file hash, feature
 and eigensolver settings, community settings incl. max_iter / seed / chunk size, the example's identity AND the bytes
 of its nodes, visible edges and features) -> another example, another damage, another encoder or other K-means
@@ -129,29 +136,37 @@ class PilotDiffusionSection:
 
 
 MODEL_KINDS = ("diffusion", "direct")
-LOSSES = ("x0_mse", "candidate_ranking")
+LOSSES = ("x0_mse", "candidate_ranking", "ranking_plus_mse")
 
 
 @dataclass(frozen=True)
 class PilotModelSection:
     kind: str                   # "diffusion" | "direct" (no noise, one forward pass)
     direct_t: int               # direct only: the constant diffusion step given to the network
-    loss: str                   # "x0_mse" | "candidate_ranking" (direct only)
+    loss: str                   # "x0_mse" | "candidate_ranking" | "ranking_plus_mse" (the last two: direct only)
+    mse_weight: float           # ranking_plus_mse only (> 0); 0 for the others
 
     @property
     def ranking(self) -> bool:
-        return self.loss == "candidate_ranking"
+        """The loss has a ranking part."""
+        return self.loss != "x0_mse"
+
+    @property
+    def combined(self) -> bool:
+        return self.loss == "ranking_plus_mse"
 
     @property
     def method(self) -> str:
         """Method-name prefix in the results."""
-        return "direct_rank" if self.ranking else self.kind
+        return {"x0_mse": self.kind, "candidate_ranking": "direct_rank", "ranking_plus_mse": "direct_combined"}[self.loss]
 
     def validate(self) -> None:
         if self.loss not in LOSSES:
             raise ConfigError(f"model.loss must be one of {LOSSES}")
         if self.ranking and self.kind != "direct":
-            raise ConfigError("model.loss = candidate_ranking needs model.kind = direct")
+            raise ConfigError("model.loss with a ranking part needs model.kind = direct")
+        if not np.isfinite(self.mse_weight) or (self.mse_weight <= 0 if self.combined else self.mse_weight != 0):
+            raise ConfigError("model.mse_weight must be > 0 for ranking_plus_mse and 0 for the other losses")
         if self.kind not in MODEL_KINDS:
             raise ConfigError(f"model.kind must be one of {MODEL_KINDS}")
         if self.direct_t < 0:
@@ -163,10 +178,17 @@ class PilotComparisonSection:
     bootstrap_samples: int      # paired bootstrap over whole windows (and, for comparison, over damages)
     bootstrap_seed: int
     interval: float             # e.g. 0.95
+    max_recovery_drop: float    # select_mse_weight: largest accepted drop of the realised recovery (0.01 = one point)
+    mse_weight_candidates: tuple[float, ...]   # select_mse_weight: every one of them must have a finished run
 
     def validate(self) -> None:
-        if self.bootstrap_samples < 1 or self.bootstrap_seed < 0 or not 0 < self.interval < 1:
-            raise ConfigError("comparison: bootstrap_samples >= 1, bootstrap_seed >= 0, 0 < interval < 1")
+        if self.bootstrap_samples < 1 or self.bootstrap_seed < 0 or not 0 < self.interval < 1 \
+                or not 0 <= self.max_recovery_drop < 1:
+            raise ConfigError("comparison: bootstrap_samples >= 1, bootstrap_seed >= 0, 0 < interval < 1, "
+                              "0 <= max_recovery_drop < 1")
+        w = self.mse_weight_candidates
+        if not w or len(set(w)) != len(w) or not all(np.isfinite(x) and x > 0 for x in w):
+            raise ConfigError("comparison.mse_weight_candidates: distinct, finite, > 0")
 
 
 @dataclass(frozen=True)
@@ -658,6 +680,17 @@ def ranking_loss(denoiser, model, examples, idx, parts, cfg, base, device) -> Te
     return torch.stack([example_ranking_loss(s, examples[i].ex.label) for s, i in zip(logits, idx)]).mean()
 
 
+def combined_loss(denoiser, model, examples, idx, parts, cfg, base, device) -> tuple[Tensor, float, float]:
+    """(ranking + mse_weight * x0 MSE, ranking part, unweighted MSE part) of one batch, from ONE forward pass."""
+    lat = batch_latents(model, examples, idx, parts, base, device, with_target=True)
+    x_in, t_norm = direct_input(lat, cfg)
+    pred = denoiser(x_in, lat.c0, t_norm, visible_block_adjacency(examples, idx, lat.offsets, device))
+    logits = batch_logits(to_ball(pred, lat, base), model, examples, idx, lat.offsets)
+    rank = torch.stack([example_ranking_loss(s, examples[i].ex.label) for s, i in zip(logits, idx)]).mean()
+    mse = F.mse_loss(pred, lat.x0)
+    return rank + cfg.model.mse_weight * mse, float(rank.detach()), float(mse.detach())
+
+
 @torch.no_grad()
 def ranking_metrics(denoiser, model, examples, parts, cfg, base: H.HepthConfig, device) -> dict[str, float]:
     """val_rank_loss = mean over the rankable examples (the early-stopping criterion), val_rank_condition = the same for
@@ -747,7 +780,7 @@ def train_denoiser(model, train_ex, train_parts, val_ex, val_parts, rule: str, c
     order_rng = np.random.default_rng([d.seed, HE.ORDER_STREAM, code])
     generator = torch.Generator().manual_seed(int(np.random.SeedSequence([d.seed, NOISE_STREAM, code])
                                                   .generate_state(1)[0]))
-    ranking = cfg.model.ranking
+    ranking, combined = cfg.model.ranking, cfg.model.combined
     usable = np.array([i for i, e in enumerate(train_ex) if (rankable(e) if ranking else len(e.ex.candidates))],
                       dtype=np.int64)
     if not len(usable):
@@ -770,12 +803,17 @@ def train_denoiser(model, train_ex, train_parts, val_ex, val_parts, rule: str, c
         if best_epoch >= 0 and epoch - best_epoch > d.patience:
             break
         denoiser.train()
-        started, losses = time.time(), []
+        started, losses, train_parts_of_loss = time.time(), [], []
         for idx in HE.batches(train_ex, order_rng.permutation(usable), d.batch_max_nodes):
             optimizer.zero_grad()
-            loss = ranking_loss(denoiser, model, train_ex, idx, train_parts, cfg, base, device) if ranking else \
-                diffusion_loss(denoiser, model, train_ex, idx, train_parts, cfg, base, schedule, t_rng, generator,
-                               device)
+            if combined:
+                loss, *both = combined_loss(denoiser, model, train_ex, idx, train_parts, cfg, base, device)
+                train_parts_of_loss.append(both)
+            elif ranking:
+                loss = ranking_loss(denoiser, model, train_ex, idx, train_parts, cfg, base, device)
+            else:
+                loss = diffusion_loss(denoiser, model, train_ex, idx, train_parts, cfg, base, schedule, t_rng,
+                                      generator, device)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite denoiser loss at epoch {epoch}")
             loss.backward()
@@ -788,10 +826,25 @@ def train_denoiser(model, train_ex, train_parts, val_ex, val_parts, rule: str, c
         metrics = validation_metrics(denoiser, model, val_ex, val_parts, cfg, base, schedule, device)
         if ranking:
             metrics.update(ranking_metrics(denoiser, model, val_ex, val_parts, cfg, base, device))
-        val = metrics["val_rank_loss" if ranking else "val_loss_all"]
+        if combined:
+            rank_part, mse_part = np.mean(train_parts_of_loss, axis=0)
+            same = [i for i, e in enumerate(val_ex) if rankable(e)]            # the examples of val_rank_loss
+            on_same = validation_metrics(denoiser, model, [val_ex[i] for i in same], [val_parts[i] for i in same], cfg,
+                                         base, schedule, device)
+            mse, identity, weight = on_same["val_loss_all"], on_same["val_identity_all"], cfg.model.mse_weight
+            metrics.update(train_rank_loss=float(rank_part), train_mse=float(mse_part), val_mse_rankable=mse,
+                           val_identity_rankable=identity, val_combined_loss=metrics["val_rank_loss"] + weight * mse,
+                           val_combined_condition=metrics["val_rank_condition"] + weight * identity)
+        val = metrics["val_combined_loss" if combined else "val_rank_loss" if ranking else "val_loss_all"]
         history.append({"epoch": epoch, "train_loss": float(np.mean(losses)), "val_loss": val, **metrics,
                         "seconds": time.time() - started})
-        if ranking:
+        if combined:
+            log(f"[denoiser {rule}] epoch {epoch} combined loss (w = {cfg.model.mse_weight:g}) train "
+                f"{history[-1]['train_loss']:.5f} = rank {metrics['train_rank_loss']:.5f} + w * MSE "
+                f"{metrics['train_mse']:.5f} | val {val:.5f} = rank {metrics['val_rank_loss']:.5f} + w * MSE "
+                f"{metrics['val_mse_rankable']:.5f} (condition {metrics['val_combined_condition']:.5f}) | val recovery "
+                f"realised {metrics['val_recovery_realised']:.4f}")
+        elif ranking:
             log(f"[denoiser {rule}] epoch {epoch} ranking loss train {history[-1]['train_loss']:.5f} | val {val:.5f} "
                 f"(condition {metrics['val_rank_condition']:.5f}) | val recovery realised "
                 f"{metrics['val_recovery_realised']:.4f}")
@@ -813,10 +866,13 @@ def train_denoiser(model, train_ex, train_parts, val_ex, val_parts, rule: str, c
     denoiser.load_state_dict(best_state)
     denoiser.eval()
     return denoiser, {"rule": rule, "history": history, "best_epoch": best_epoch, "best_val_loss": best,
-                      "loss": cfg.model.loss,
+                      "loss": cfg.model.loss, "mse_weight": cfg.model.mse_weight,
                       "ranking_examples": {"train": ranking_exclusions(train_ex),
                                            "validation_primary_level": ranking_exclusions(val_ex)} if ranking else None,
-                      "epoch_selected_by": "lowest val_rank_loss = mean ranking loss over the rankable validation "
+                      "epoch_selected_by": "lowest val_combined_loss = val_rank_loss + mse_weight * val_mse_rankable, "
+                                           "both over the rankable validation examples at the primary level (NOT the "
+                                           "recovery rate)" if combined else
+                                           "lowest val_rank_loss = mean ranking loss over the rankable validation "
                                            "examples at the primary level (NOT the recovery rate, NOT the x0 MSE)"
                                            if ranking else "lowest val_loss_all = x0 MSE over all nodes of the validation examples at "
                                            "the primary level (NOT the recovery rate)",
@@ -1195,3 +1251,69 @@ def untrained_check(model, examples, parts, cfg: DiffusionPilotConfig, base: H.H
     return {"max_abs_score_difference": max((float(np.abs(a - b).max()) for a, b in zip(scores, encoder) if len(a)),
                                             default=0.0),
             "repairs": repair_similarity(rows, "untrained", "encoder")}
+
+
+def example_fingerprints(examples: list[HE.Example], group: str) -> list[dict]:
+    """Per example: SHA-256 of WHICH citations were removed, of the candidate pairs with their labels and k, and of the
+    visible damaged neighbourhood (global node ids) - to prove that two runs used the same damages and candidates."""
+    out = []
+    for e in examples:
+        c, n = e.ex.candidates.astype(np.int64), e.ex.nodes.astype(np.int64)
+        keys = H.undirected_keys(n[c[:, 0]], n[c[:, 1]], e.node_count)
+        visible = H.undirected_keys(n[e.ex.edges[:, 0]], n[e.ex.edges[:, 1]], e.node_count)
+        order = np.argsort(keys)
+        out.append({"group": group, "window": e.window, "attack": e.attack, "level": e.level, "series": e.series,
+                    "centre": int(e.ex.centre), "removed_sha256": array_sha(np.sort(e.removed_keys.astype(np.int64))),
+                    "candidates_sha256": array_sha(keys[order], e.ex.label[order].astype(np.int64),
+                                                   np.array([e.ex.k, e.ex.m], dtype=np.int64)),
+                    "visible_sha256": array_sha(np.sort(n), np.sort(visible))})
+    return out
+
+
+def select_mse_weight(reference: list[dict], candidates: dict[float, list[dict]], level: float, max_drop: float,
+                      required_weights: tuple[float, ...], partial: bool = False) -> dict:
+    """The rule fixed before the runs (second chat 2026-12-15), on VALIDATION rows only: among the weights whose realised
+    recovery at ``level`` is at most ``max_drop`` below the pure ranking model's for EVERY attack, the largest weight.
+    None when no weight passes (reported, never forced). Rows = one method's evaluation rows per run; every run must
+    cover the same examples. Incomplete input is refused with what is missing: every attack of hepth.ATTACKS needs rows at
+    ``level`` with removed citations and valid counts in every run, and the weights must be exactly ``required_weights``.
+    ``partial`` = a small check with fewer weights: the table is made, but never a selection."""
+    key = lambda r: (r["window"], r["attack"], r["level"], r["series"], r["centre"], r["m"])          # noqa: E731
+    if not candidates:
+        raise ValueError("no candidate weight")
+    missing, extra = sorted(set(required_weights) - set(candidates)), sorted(set(candidates) - set(required_weights))
+    if extra:
+        raise ValueError(f"mse_weight {extra} is not among the candidates fixed before the runs {list(required_weights)}")
+    if missing and not partial:
+        raise ValueError(f"no run for mse_weight {missing}; all of {list(required_weights)} are needed for the choice")
+
+    def recovery(rows, name):
+        hits: dict[str, list[int]] = {}
+        for r in rows:
+            if r["level"] == level:
+                if not (np.isfinite(r["m"]) and np.isfinite(r["realised_hits"]) and 0 <= r["realised_hits"] <= r["m"]):
+                    raise ValueError(f"{name}: invalid counts (realised_hits {r['realised_hits']}, m {r['m']}) for "
+                                     f"{r['attack']}, window {r['window']}, centre {r['centre']}")
+                h = hits.setdefault(r["attack"], [0, 0])
+                h[0] += r["realised_hits"]
+                h[1] += r["m"]
+        for attack in H.ATTACKS:
+            if attack not in hits:
+                raise ValueError(f"{name}: no results for the {attack} attack at level {level}")
+            if not hits[attack][1]:
+                raise ValueError(f"{name}: no removed citations for the {attack} attack at level {level}")
+        if set(hits) != set(H.ATTACKS):
+            raise ValueError(f"{name}: unknown attacks {sorted(set(hits) - set(H.ATTACKS))}")
+        return {attack: h / m for attack, (h, m) in sorted(hits.items())}
+
+    expected, base = sorted(map(key, reference)), recovery(reference, "ranking model")
+    table = {}
+    for w in sorted(candidates):
+        if sorted(map(key, candidates[w])) != expected:
+            raise ValueError(f"mse_weight {w}: evaluated on other examples than the ranking model")
+        rate = recovery(candidates[w], f"mse_weight {w:g}")
+        drop = {a: base[a] - rate[a] for a in base}
+        table[w] = {"recovery": rate, "drop": drop, "passes": all(d <= max_drop + 1e-12 for d in drop.values())}
+    passing = [w for w in table if table[w]["passes"]]
+    return {"level": level, "max_drop": max_drop, "required_weights": list(required_weights), "ranking_recovery": base,
+            "weights": table, "partial_check": partial, "selected": max(passing) if passing and not partial else None}

@@ -8,6 +8,7 @@ direct_t = 999                           # [Claude] [NO SOURCE] the last step = 
                                          # constant in training and in repair
 loss = "candidate_ranking"               # [students + second chat] [NO SOURCE in HypDiff]: each removed citation
                                          # against the true non-edges of the same centre; mean per neighbourhood
+mse_weight = 0.0                         # ranking_plus_mse only (hepth_direct_combined.toml)
 
 [communities]
 # K-means on the CONDITION encoding only; k = min(rule k, distinct points) [second chat 2026-12-14]
@@ -61,6 +62,9 @@ selection_level = 0.3                    # [students] the primary level, as the 
 bootstrap_samples = 2000                 # paired bootstrap over whole windows; number as the PROTEINS runs
 bootstrap_seed = 20261221
 interval = 0.95
+max_recovery_drop = 0.01                 # choosing mse_weight: at most one percentage point below the pure ranking
+                                         # model, per attack [students + second chat] [NO SOURCE]
+mse_weight_candidates = [1.0, 10.0, 100.0]   # all must be run before the choice [NO SOURCE]
 
 [oracle_check]
 # oracle_target ONLY (decode the encoding of the graph WITH the centre's hidden citations), before any community /
