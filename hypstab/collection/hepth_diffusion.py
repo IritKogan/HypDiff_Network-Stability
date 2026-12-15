@@ -34,6 +34,17 @@ noisy input is all zeros and the time input is the constant model.direct_t / T, 
 pass: x0_hat = f(0, c0, direct_t | visible edges). The target (hidden edges) is used only in the loss and in labelled
 error measures (latent_errors), never as an input.
 
+RANKING LOSS (model.loss = "candidate_ranking", direct model only; students + second chat 2026-12-15, no HypDiff
+source): replaces the x0 MSE. For one example with Fermi-Dirac logits s on its candidates, P = candidates that are
+removed citations (label 1), N = true non-edges (label 0); neutral pairs (label -1) are ignored:
+    loss(example) = 1/|P| * sum_{p in P} [ log( exp(s_p) + sum_{n in N} exp(s_n) ) - s_p ]
+Every positive competes with the negatives of the SAME centre only; another positive is never its competitor. The batch
+loss is the mean over examples, so a neighbourhood with many pairs does not weigh more. Examples without a covered
+positive or without a negative are left out of the loss (counted), never out of the evaluation. Best epoch = lowest
+validation ranking loss at the primary level (x0 MSE and recovery are reported only). By hand: s_P = {1, 0}, s_N = {0}
+-> (log(e + 1) - 1 + log 2) / 2 = 0.50320. Compared with the x0-MSE direct model, the epoch criterion and the set of
+training examples in the loss differ too, so a difference is not due to the loss alone.
+
 COMMUNITY CACHE: a partition is stored under a key = SHA-256 of everything it depends on (encoder file hash, feature
 and eigensolver settings, community settings incl. max_iter / seed / chunk size, the example's identity AND the bytes
 of its nodes, visible edges and features) -> another example, another damage, another encoder or other K-means
@@ -118,14 +129,29 @@ class PilotDiffusionSection:
 
 
 MODEL_KINDS = ("diffusion", "direct")
+LOSSES = ("x0_mse", "candidate_ranking")
 
 
 @dataclass(frozen=True)
 class PilotModelSection:
     kind: str                   # "diffusion" | "direct" (no noise, one forward pass)
     direct_t: int               # direct only: the constant diffusion step given to the network
+    loss: str                   # "x0_mse" | "candidate_ranking" (direct only)
+
+    @property
+    def ranking(self) -> bool:
+        return self.loss == "candidate_ranking"
+
+    @property
+    def method(self) -> str:
+        """Method-name prefix in the results."""
+        return "direct_rank" if self.ranking else self.kind
 
     def validate(self) -> None:
+        if self.loss not in LOSSES:
+            raise ConfigError(f"model.loss must be one of {LOSSES}")
+        if self.ranking and self.kind != "direct":
+            raise ConfigError("model.loss = candidate_ranking needs model.kind = direct")
         if self.kind not in MODEL_KINDS:
             raise ConfigError(f"model.kind must be one of {MODEL_KINDS}")
         if self.direct_t < 0:
@@ -168,6 +194,7 @@ class PilotDenoiserSection:
 class PilotExamplesSection:
     train_max_centres_per_damage: int     # <= encoder_training.max_centres_per_damage (pilot size)
     val_max_centres_per_damage: int
+    evaluate_train: bool                  # direct only: also evaluate on the TRAINING examples (diagnostic)
 
     def validate(self) -> None:
         if min(self.train_max_centres_per_damage, self.val_max_centres_per_damage) < 1:
@@ -224,6 +251,8 @@ class DiffusionPilotConfig:
         if max(self.sampling.t_stars) >= self.diffusion.timesteps:
             raise ConfigError("sampling.t_stars must be < diffusion.timesteps")
         schedule_of(self).check_t_star(max(self.sampling.t_stars))
+        if self.examples.evaluate_train and self.model.kind != "direct":
+            raise ConfigError("examples.evaluate_train needs model.kind = direct")
         if self.model.direct_t >= self.diffusion.timesteps:
             raise ConfigError("model.direct_t must be < diffusion.timesteps")
 
@@ -589,6 +618,65 @@ def diffusion_loss(denoiser, model, examples, idx, parts, cfg, base, schedule, t
     return F.mse_loss(denoiser(x_t, lat.c0, t_norm, adj), lat.x0)
 
 
+def rankable(e: HE.Example) -> bool:
+    """Has a covered removed citation AND a true non-edge among its candidates."""
+    return bool((e.ex.label == 1).any() and (e.ex.label == 0).any())
+
+
+def ranking_exclusions(examples: list[HE.Example]) -> dict[str, int]:
+    """Examples by why they are in or out of the ranking loss (exclusive classes, checked in this order)."""
+    out = {"used": 0, "without_candidates": 0, "without_covered_positive": 0, "without_negative": 0}
+    for e in examples:
+        label = e.ex.label
+        out["without_candidates" if not len(label) else "without_covered_positive" if not (label == 1).any()
+            else "without_negative" if not (label == 0).any() else "used"] += 1
+    return out
+
+
+def example_ranking_loss(logits: Tensor, label: np.ndarray) -> Tensor:
+    """The formula of the module docstring for one example (needs >= 1 positive and >= 1 negative)."""
+    label = torch.as_tensor(np.asarray(label), device=logits.device)
+    pos, neg = logits[label == 1], logits[label == 0]
+    if not len(pos) or not len(neg):
+        raise ValueError("ranking loss needs a positive and a negative candidate")
+    return F.softplus(torch.logsumexp(neg, dim=0) - pos).mean()           # log(e^p + S) - p = softplus(log S - p)
+
+
+def batch_logits(points: Tensor, model, examples, idx, offsets: np.ndarray) -> list[Tensor]:
+    """Fermi-Dirac logits of every example's candidates (differentiable in the points)."""
+    sizes = [len(examples[i].ex.candidates) for i in idx]
+    pairs = np.concatenate([examples[i].ex.candidates.astype(np.int64) + offsets[j] for j, i in enumerate(idx)])
+    return list(torch.split(model.edge_logits(points, torch.as_tensor(pairs, device=points.device)), sizes))
+
+
+def ranking_loss(denoiser, model, examples, idx, parts, cfg, base, device) -> Tensor:
+    """Mean over the batch's examples of example_ranking_loss; the target encoding is not computed."""
+    lat = batch_latents(model, examples, idx, parts, base, device, with_target=False)
+    x_in, t_norm = direct_input(lat, cfg)
+    pred = denoiser(x_in, lat.c0, t_norm, visible_block_adjacency(examples, idx, lat.offsets, device))
+    logits = batch_logits(to_ball(pred, lat, base), model, examples, idx, lat.offsets)
+    return torch.stack([example_ranking_loss(s, examples[i].ex.label) for s, i in zip(logits, idx)]).mean()
+
+
+@torch.no_grad()
+def ranking_metrics(denoiser, model, examples, parts, cfg, base: H.HepthConfig, device) -> dict[str, float]:
+    """val_rank_loss = mean over the rankable examples (the early-stopping criterion), val_rank_condition = the same for
+    returning the condition (the encoder), and the recovery over ALL examples, reported only."""
+    denoiser.eval()
+    scores, _ = direct_scores(denoiser, model, examples, parts, cfg, base, device)
+    condition = HE.model_scores(model, examples, base, device, cfg.denoiser.batch_max_nodes)
+    use = [i for i, e in enumerate(examples) if rankable(e)]
+    if not use:
+        raise ValueError("no validation example can enter the ranking loss")
+    mean = lambda ss: float(np.mean([float(example_ranking_loss(torch.as_tensor(ss[i]), examples[i].ex.label))  # noqa: E731
+                                     for i in use]))
+    rows = HE.evaluate(examples, scores, base.encoder_training.tie_seed, "x")
+    removed = max(sum(r["m"] for r in rows), 1)
+    return {"val_rank_loss": mean(scores), "val_rank_condition": mean(condition),
+            "val_recovery_realised": sum(r["realised_hits"] for r in rows) / removed,
+            "val_recovery_expected": sum(r["expected_hits"] for r in rows) / removed}
+
+
 NODE_SETS = ("all", "centre", "candidates")
 
 
@@ -659,9 +747,11 @@ def train_denoiser(model, train_ex, train_parts, val_ex, val_parts, rule: str, c
     order_rng = np.random.default_rng([d.seed, HE.ORDER_STREAM, code])
     generator = torch.Generator().manual_seed(int(np.random.SeedSequence([d.seed, NOISE_STREAM, code])
                                                   .generate_state(1)[0]))
-    usable = np.array([i for i, e in enumerate(train_ex) if len(e.ex.candidates)], dtype=np.int64)
+    ranking = cfg.model.ranking
+    usable = np.array([i for i, e in enumerate(train_ex) if (rankable(e) if ranking else len(e.ex.candidates))],
+                      dtype=np.int64)
     if not len(usable):
-        raise ValueError("no training example has candidates")
+        raise ValueError("no training example can enter the loss")
     denoiser = build_denoiser(base.encoder.dim, cfg).to(device)
     optimizer = torch.optim.Adam(denoiser.parameters(), lr=d.learning_rate)
     history, best, best_epoch, best_state, first = [], np.inf, -1, None, 0
@@ -683,20 +773,30 @@ def train_denoiser(model, train_ex, train_parts, val_ex, val_parts, rule: str, c
         started, losses = time.time(), []
         for idx in HE.batches(train_ex, order_rng.permutation(usable), d.batch_max_nodes):
             optimizer.zero_grad()
-            loss = diffusion_loss(denoiser, model, train_ex, idx, train_parts, cfg, base, schedule, t_rng, generator,
-                                  device)
+            loss = ranking_loss(denoiser, model, train_ex, idx, train_parts, cfg, base, device) if ranking else \
+                diffusion_loss(denoiser, model, train_ex, idx, train_parts, cfg, base, schedule, t_rng, generator,
+                               device)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite denoiser loss at epoch {epoch}")
             loss.backward()
+            if ranking and not all(torch.isfinite(p.grad).all() for p in denoiser.parameters() if p.grad is not None):
+                raise RuntimeError(f"non-finite gradient at epoch {epoch}")
             if d.grad_clip_norm > 0:
                 torch.nn.utils.clip_grad_norm_(denoiser.parameters(), d.grad_clip_norm)
             optimizer.step()
             losses.append(float(loss.detach()))
         metrics = validation_metrics(denoiser, model, val_ex, val_parts, cfg, base, schedule, device)
-        val = metrics["val_loss_all"]
+        if ranking:
+            metrics.update(ranking_metrics(denoiser, model, val_ex, val_parts, cfg, base, device))
+        val = metrics["val_rank_loss" if ranking else "val_loss_all"]
         history.append({"epoch": epoch, "train_loss": float(np.mean(losses)), "val_loss": val, **metrics,
                         "seconds": time.time() - started})
-        log(f"[denoiser {rule}] epoch {epoch} train {history[-1]['train_loss']:.5f} | val all {val:.5f} "
+        if ranking:
+            log(f"[denoiser {rule}] epoch {epoch} ranking loss train {history[-1]['train_loss']:.5f} | val {val:.5f} "
+                f"(condition {metrics['val_rank_condition']:.5f}) | val recovery realised "
+                f"{metrics['val_recovery_realised']:.4f}")
+        log(f"[denoiser {rule}] epoch {epoch} train {history[-1]['train_loss']:.5f} | val all "
+            f"{metrics['val_loss_all']:.5f} "
             f"(condition {metrics['val_identity_all']:.5f}) centre {metrics['val_loss_centre']:.5f} "
             f"({metrics['val_identity_centre']:.5f}) candidates {metrics['val_loss_candidates']:.5f} "
             f"({metrics['val_identity_candidates']:.5f}) | correction {metrics['val_correction_all']:.2e} "
@@ -713,10 +813,15 @@ def train_denoiser(model, train_ex, train_parts, val_ex, val_parts, rule: str, c
     denoiser.load_state_dict(best_state)
     denoiser.eval()
     return denoiser, {"rule": rule, "history": history, "best_epoch": best_epoch, "best_val_loss": best,
-                      "epoch_selected_by": "lowest val_loss_all = x0 MSE over all nodes of the validation examples at "
+                      "loss": cfg.model.loss,
+                      "ranking_examples": {"train": ranking_exclusions(train_ex),
+                                           "validation_primary_level": ranking_exclusions(val_ex)} if ranking else None,
+                      "epoch_selected_by": "lowest val_rank_loss = mean ranking loss over the rankable validation "
+                                           "examples at the primary level (NOT the recovery rate, NOT the x0 MSE)"
+                                           if ranking else "lowest val_loss_all = x0 MSE over all nodes of the validation examples at "
                                            "the primary level (NOT the recovery rate)",
                       "train_examples_used": int(len(usable)),
-                      "train_examples_without_candidates_skipped": int(len(train_ex) - len(usable)),
+                      "train_examples_without_candidates_skipped": int(sum(not len(e.ex.candidates) for e in train_ex)),
                       "train_examples_without_covered_positive": int(sum((e.ex.label == 1).sum() == 0
                                                                          for e in train_ex)),
                       "early_stopped": best_epoch + d.patience < d.max_epochs - 1}

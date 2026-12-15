@@ -7,6 +7,7 @@
 [model]
 kind = "diffusion"                       # "diffusion" | "direct" (hepth_direct.toml)
 direct_t = 999                           # direct only; not used by the diffusion
+loss = "x0_mse"                          # "x0_mse" | "candidate_ranking" (direct only, hepth_direct_rank.toml)
 
 [communities]
 # K-means on the CONDITION encoding only; k = min(rule k, distinct points) [second chat 2026-12-14]
@@ -47,6 +48,7 @@ seed = 20261219
 [examples]
 train_max_centres_per_damage = 30        # pilot size (encoder run: 100) [NO SOURCE]; K-means cost ~2 min at 8,723 nodes
 val_max_centres_per_damage = 30          # [NO SOURCE]
+evaluate_train = false                   # direct only
 
 [sampling]
 t_stars = [100, 300, 600]                # [NO SOURCE] pilot grid; a_999 ~ 0.39 at T = 1000, delta = 0.4

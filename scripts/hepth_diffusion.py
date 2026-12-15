@@ -2,7 +2,8 @@
 with the encoder, its noise-only twin, Adamic-Adar, common neighbours and random. Never reads a test window.
 
 With model.kind = "direct" (configs/hypstab/hepth_direct.toml) the same script trains and evaluates the DIRECT model:
-no noise, no start_gap, no noise-only twin; method name "direct|<rule>". Default run folder: ..._direct.
+no noise, no start_gap, no noise-only twin; method name "direct|<rule>", or "direct_rank|<rule>" with model.loss = "candidate_ranking" (hepth_direct_rank.toml).
+Default run folder: ..._<method prefix>.
 
 Usage (from the repository root):
     python scripts/hepth_diffusion.py --config configs/hypstab/hepth_diffusion.toml --encoder-run DIR
@@ -10,6 +11,8 @@ Usage (from the repository root):
         [--smoke]                      last 3 training windows, 1 validation window, 5 centres per damage, 2 epochs
         [--resume]                     continue (same configs, data, encoder and tracked code; only
                                        communities.accepted_failures may differ)
+        [--reference-run DIR]          direct only: a finished x0_mse direct run; its network is scored on the SAME
+                                       examples as method "direct_mse|<rule>" and compared
         [--set section.key=value ...]  override the diffusion config (TOML syntax); saved in the run
 
 Phases (each resumable; progress printed):
@@ -88,12 +91,43 @@ def overall_cuda_peak(method_timing: dict) -> float | None:
     return max(peaks) if peaks else None
 
 
+def load_reference(path: Path, cfg, base_toml: str, data_sha: str, encoder_sha: str) -> tuple[dict, dict]:
+    """(network weights per rule, provenance) of a finished x0_mse direct run that differs from this run only in the
+    loss, the epoch limits and the evaluation; anything else that differs is refused."""
+    import tomllib
+    if not (path / "summary.json").exists():
+        raise SystemExit(f"--reference-run: {path} is not a finished run")
+    info = json.loads((path / "run_info.json").read_text(encoding="utf-8"))
+    raw = tomllib.loads((path / "config_diffusion.toml").read_text(encoding="utf-8"))
+    mine = tomllib.loads(HD.pilot_config_to_toml(cfg))
+    raw["model"].setdefault("loss", "x0_mse")                        # runs saved before the key existed (e4ad29f)
+    if raw["model"]["kind"] != "direct" or raw["model"]["loss"] != "x0_mse":
+        raise SystemExit("--reference-run must be a direct model trained with the x0 MSE")
+    for c in (raw, mine):
+        c["model"].pop("loss")
+        for key in ("max_epochs", "patience"):
+            c["denoiser"].pop(key)
+        c["examples"].pop("evaluate_train", None)
+        c["communities"].pop("accepted_failures")
+    for section in ("model", "communities", "diffusion", "denoiser", "examples"):
+        if raw[section] != mine[section]:
+            raise SystemExit(f"--reference-run: [{section}] differs from this run's config")
+    if info["data_sha256"] != data_sha or info["encoder_run"]["encoder_sha256"] != encoder_sha or \
+            (path / "config_base.toml").read_text(encoding="utf-8") != base_toml:
+        raise SystemExit("--reference-run: the data, the encoder or the encoder run's config differs")
+    files = {rule: path / f"denoiser_{rule}.pt" for rule in cfg.communities.rules}
+    return ({rule: torch.load(f, map_location="cpu", weights_only=True) for rule, f in files.items()},
+            {"path": str(path), "commit": info["git"]["commit"], "smoke": info["smoke"],
+             "denoiser_sha256": {rule: ES.file_sha256(f) for rule, f in files.items()}})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
     parser.add_argument("--encoder-run", required=True)
     parser.add_argument("--edges")
     parser.add_argument("--run-dir")
+    parser.add_argument("--reference-run")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--set", action="append", default=[])
@@ -114,8 +148,10 @@ def main() -> None:
         raw["denoiser"]["max_epochs"], raw["denoiser"]["patience"] = 2, 2
     cfg = HD.pilot_config_from_dict(ES.apply_overrides(raw, args.set))
     cfg.check_against(base)
-    direct = cfg.model.kind == "direct"
-    run_dir = Path(args.run_dir or Path(base.run.output_root) / f"{base.run.name}_{cfg.model.kind}{'_smoke' if args.smoke else ''}")
+    direct, prefix = cfg.model.kind == "direct", cfg.model.method
+    if args.reference_run and not cfg.model.ranking:
+        raise SystemExit("--reference-run needs model.loss = candidate_ranking")
+    run_dir = Path(args.run_dir or Path(base.run.output_root) / f"{base.run.name}_{prefix}{'_smoke' if args.smoke else ''}")
     run_dir.mkdir(parents=True, exist_ok=True)
     if (run_dir / "summary.json").exists():
         raise SystemExit(f"{run_dir} holds a finished run; choose another --run-dir")
@@ -126,11 +162,14 @@ def main() -> None:
     encoder_sha = ES.file_sha256(enc_run / "encoder.pt")
     pilot_toml, base_toml = HD.pilot_config_to_toml(cfg), H.hepth_config_to_toml(base)
     device = resolve_device(base.run.device)
+    reference_states, reference_info = load_reference(Path(args.reference_run), cfg, base_toml, data_sha, encoder_sha) \
+        if args.reference_run else ({}, None)
     info = {"git": git_info(), "versions": library_versions(), "device": str(device), "smoke": args.smoke,
             "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None, "argv": sys.argv,
             "data_sha256": data_sha, "code_state": ES.code_state(),
             "encoder_run": {"path": str(enc_run), "encoder_sha256": encoder_sha,
-                            "config_sha256": ES.file_sha256(enc_run / "config.toml")}}
+                            "config_sha256": ES.file_sha256(enc_run / "config.toml")},
+            "reference_run": reference_info}
     started_before = (run_dir / "run_info.json").exists()
     if args.resume:
         if not started_before:
@@ -142,6 +181,9 @@ def main() -> None:
         first = json.loads((run_dir / "run_info.json").read_text(encoding="utf-8"))
         if first.get("data_sha256") != data_sha or first["encoder_run"]["encoder_sha256"] != encoder_sha:
             raise SystemExit("--resume: the data file or the encoder differs from the interrupted run's")
+        if ((first.get("reference_run") or {}).get("denoiser_sha256")
+                != (reference_info or {}).get("denoiser_sha256")):
+            raise SystemExit("--resume: the --reference-run differs from the interrupted run's")
         b, n = first.get("code_state") or {}, info["code_state"]
         if (b.get("commit"), b.get("tracked_changes_sha256")) != (n["commit"], n["tracked_changes_sha256"]):
             raise SystemExit("--resume: the code differs from the interrupted run's")
@@ -254,7 +296,13 @@ def main() -> None:
     if device.type == "cuda":
         memory["cuda_peak_mb_training"] = torch.cuda.max_memory_allocated() / 2**20
         torch.cuda.reset_peak_memory_stats()
-    del sets["train"]
+    references = {}
+    for rule, state in reference_states.items():
+        references[rule] = HD.build_denoiser(base.encoder.dim, cfg).to(device)
+        references[rule].load_state_dict(state)
+        references[rule].eval()
+    if not cfg.examples.evaluate_train:
+        del sets["train"]
     gc.collect()
 
     # ---- 5-6. evaluation
@@ -307,8 +355,12 @@ def main() -> None:
                                                                  base, t_star, clip, device, log, name))
 
     def direct_rows(group: str, rule: str) -> list[dict]:
-        return method_rows(group, f"direct|{rule}", lambda: HD.direct_scores(
-            denoisers[rule], model, sets[group], parts[(rule, group)], cfg, base, device))
+        out = []
+        for name, nets in ((prefix, denoisers), ("direct_mse", references)):
+            if rule in nets:
+                out += method_rows(group, f"{name}|{rule}", lambda nets=nets: HD.direct_scores(
+                    nets[rule], model, sets[group], parts[(rule, group)], cfg, base, device))
+        return out
 
     t3 = time.time()
     rows = baselines("validation")
@@ -324,7 +376,7 @@ def main() -> None:
         by_method.setdefault(r["method"], []).append(r)
     agreements = {}                                 # realised repairs: same count vs exactly the same edges
     for name in sorted(by_method):
-        if name.startswith(("direct|", "diffusion|", "noise_only|")):
+        if name.startswith(("direct|", "direct_rank|", "direct_mse|", "diffusion|", "noise_only|")):
             agreements[f"{name} vs encoder"] = HD.agreement(by_method[name], by_method["encoder"])
     for rule in () if direct else cfg.communities.rules:
         for clip in cfg.sampling.clip_options:
@@ -336,7 +388,7 @@ def main() -> None:
     for k, v in agreements.items():
         log(f"[agreement] {k}: same number correct {v['same_correct_count']:.3f}, same added edges "
             f"{v['same_added_edges']:.3f}")
-    selected, selection = HD.select_setting(rows, f"{cfg.model.kind}|", cfg.sampling.selection_level)
+    selected, selection = HD.select_setting(rows, f"{prefix}|", cfg.sampling.selection_level)
     if direct:
         sel_rule = selected.split("|")[1]
     else:
@@ -354,6 +406,11 @@ def main() -> None:
         for kind in () if direct else ("diffusion", "noise_only"):
             holdout_rows += diffusion_rows("holdout", kind, *sel)
         seconds["evaluation_holdout"] = time.time() - t4
+    train_rows = []
+    if "train" in sets:                                        # diagnostic: does it recover what it was trained on?
+        t5 = time.time()
+        train_rows = baselines("train") + direct_rows("train", sel_rule)
+        seconds["evaluation_train"] = time.time() - t5
     memory["cuda_peak_mb_evaluation"] = overall_cuda_peak(method_seconds)    # max over methods (None on CPU)
     memory["peak_rss_mb_end"] = ES.peak_rss_mb()
 
@@ -362,30 +419,34 @@ def main() -> None:
     pd.DataFrame(drop(rows)).to_csv(run_dir / "evaluation.csv", index=False)
     if holdout_rows:
         pd.DataFrame(drop(holdout_rows)).to_csv(run_dir / "evaluation_holdout.csv", index=False)
+    if train_rows:
+        pd.DataFrame(drop(train_rows)).to_csv(run_dir / "evaluation_train.csv", index=False)
     pe_rows = []
     for method in sorted({r["method"] for r in rows}):
         pe_rows += HE.pe_table([r for r in rows if r["method"] == method], sets["validation"])
     pd.DataFrame(pe_rows).to_csv(run_dir / "pe.csv", index=False)
     sel_twin = None if direct else HD.setting_name("noise_only", *sel)
-    references = [b for b in ("encoder", "adamic_adar", "random", sel_twin) if b]
-    groups = [(name, rs) for name, rs in (("validation", rows), ("holdout", holdout_rows)) if rs]
+    sel_reference = f"direct_mse|{sel_rule}" if references else None
+    comparisons = [(selected, b) for b in ("encoder", sel_reference, "adamic_adar", "random", sel_twin) if b]
+    if sel_reference:
+        comparisons += [(sel_reference, "encoder"), (sel_reference, "adamic_adar")]
+    groups = [(name, rs) for name, rs in (("validation", rows), ("holdout", holdout_rows), ("train", train_rows)) if rs]
     added = []
     for name, rs in groups:
         for method in sorted({r["method"] for r in rs}):
             table = HD.added_edges_table([r for r in rs if r["method"] == method], sets[name])
             added += [{"group": name, **line} for line in table]
     pd.DataFrame(added).to_csv(run_dir / "added_edges.csv.gz", index=False)
-    bootstrap = {name: {f"{selected} minus {b}": HD.paired_bootstrap(rs, selected, b, cfg.comparison)
-                        for b in references} for name, rs in groups}
-    similarity = {name: {f"{selected} vs encoder": HD.repair_similarity(rs, selected, "encoder")}
+    bootstrap = {name: {f"{a} minus {b}": HD.paired_bootstrap(rs, a, b, cfg.comparison)
+                        for a, b in comparisons} for name, rs in groups}
+    similarity = {name: {f"{selected} vs {b}": HD.repair_similarity(rs, selected, b)
+                         for b in ("encoder", sel_reference) if b}
                   for name, rs in groups}
     errors = {name: HD.latent_errors(denoisers[sel_rule], model, sets[name], parts[(sel_rule, name)], cfg, base, device)
               for name, _ in groups} if direct else None
     paired = {}
-    for name, rs in (("validation", rows), ("holdout", holdout_rows)):
-        if rs:
-            paired[name] = {f"{selected} minus {b}": HE.paired_by_window(rs, selected, b)
-                            for b in references}
+    for name, rs in groups:
+        paired[name] = {f"{a} minus {b}": HE.paired_by_window(rs, a, b) for a, b in comparisons}
     summary = {"selected": selected, "selection_scores": selection, "training": training,
                "communities": {"partitions": len(records), "flagged_accepted": len(flagged)},
                "start_gap_median": {f"{r}|{part}|{metric}": float(np.nanmedian([g[metric.format(part=part)]
@@ -395,6 +456,7 @@ def main() -> None:
                                     + [f"offset_ratio_{{part}}_t{t}" for t in cfg.sampling.t_stars]
                                     + [f"offset_zero_noise_{{part}}_t{t}" for t in cfg.sampling.t_stars]},
                "results": ES.summarise(rows), "results_holdout": ES.summarise(holdout_rows) if holdout_rows else None,
+               "results_train": ES.summarise(train_rows) if train_rows else None, "reference_run": reference_info,
                "paired": paired, "paired_bootstrap": bootstrap, "repair_similarity": similarity,
                "latent_errors": errors, "untrained_check": untrained or None, "memory": memory, "seconds": seconds,
                "seconds_per_method": method_seconds,
@@ -405,7 +467,7 @@ def main() -> None:
     level = cfg.sampling.selection_level
     for key, value in summary["results"].items():
         if key.endswith(f"|{level}") and (key.split("|")[0] in ("encoder", "adamic_adar", "oracle_target", "random")
-                                          or key.startswith(selected + "|")
+                                          or key.startswith(selected + "|") or key.startswith("direct_mse|")
                                           or (sel_twin and key.startswith(sel_twin + "|"))):
             log(f"{key:<55} recovery {value['recovery_expected']:.3f} (realised {value['recovery_realised']:.3f})")
     for name, block in paired.items():
@@ -423,17 +485,26 @@ def main() -> None:
                             f"[{x['window']['low']:+.3f}, {x['window']['high']:+.3f}], higher in "
                             f"{x['windows_a_higher']}/{x['windows']} windows")
     for name, block in similarity.items():
-        for key, v in block[f"{selected} vs encoder"].items():
-            if key.endswith(f"|{level}"):
-                log(f"SIMILARITY {name} {selected} vs encoder {key}: same added edges {v['same_added_edges']:.3f}, "
-                    f"Jaccard {v['mean_jaccard']:.3f} ({v['examples']} examples, {v['examples_k0_left_out']} with k = 0 "
-                    f"left out)")
+        for comparison, values in block.items():
+            for key, v in values.items():
+                if key.endswith(f"|{level}"):
+                    log(f"SIMILARITY {name} {comparison} {key}: same added edges {v['same_added_edges']:.3f}, "
+                        f"Jaccard {v['mean_jaccard']:.3f} ({v['examples']} examples, {v['examples_k0_left_out']} with "
+                        f"k = 0 left out)")
     for name, block in (errors or {}).items():
         for key, v in block.items():
             if key.endswith(f"|{level}"):
                 log(f"MSE {name} {key}: " + "; ".join(
                     f"{part} model {v[f'model_{part}']:.5f} / condition {v[f'condition_{part}']:.5f} / correction "
                     f"{v[f'correction_{part}']:.2e}" for part in HD.NODE_SETS))
+    for name, block in (("holdout", summary["results_holdout"]), ("train", summary["results_train"])):
+        for key, value in (block or {}).items():
+            if key.endswith(f"|{level}"):
+                log(f"{name} {key:<50} recovery realised {value['recovery_realised']:.3f} (expected "
+                    f"{value['recovery_expected']:.3f})")
+    for rule, t in training.items():
+        if t.get("ranking_examples"):
+            log(f"[ranking loss {rule}] examples {t['ranking_examples']}")
     log(f"seconds {seconds}; memory {memory}")
     log(f"done -> {run_dir}")
 

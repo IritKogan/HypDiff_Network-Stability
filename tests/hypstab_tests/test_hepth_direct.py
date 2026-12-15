@@ -24,15 +24,15 @@ QUIET = lambda m: None                                                          
 
 
 def direct_config(**sections):
-    return pilot_config(**{**sections, "model": {"kind": "direct", "direct_t": 999}})
+    return pilot_config(**{**sections, "model": {"kind": "direct", "direct_t": 999, "loss": "x0_mse"}})
 
 
 def test_direct_config_matches_the_pilot_except_the_documented_keys():
     direct, pilot = HD.load_pilot_config(DIRECT), HD.load_pilot_config(PILOT)
     direct.check_against(H.load_hepth_config(CONFIG))
-    assert direct.model == HD.PilotModelSection("direct", 999) and pilot.model.kind == "diffusion"
+    assert direct.model == HD.PilotModelSection("direct", 999, "x0_mse") and pilot.model.kind == "diffusion"
     assert direct.communities.rules == ("fixed",)
-    assert direct.examples == HD.PilotExamplesSection(10, 10)
+    assert direct.examples == HD.PilotExamplesSection(10, 10, False)
     assert dataclasses.replace(direct, model=pilot.model, examples=pilot.examples, communities=dataclasses.replace(
         direct.communities, rules=pilot.communities.rules)) == pilot
     for bad in ({"kind": "other", "direct_t": 0}, {"kind": "direct", "direct_t": 1000}):
@@ -237,7 +237,7 @@ def test_direct_script_smoke_and_resume(tmp_path):
         f"direct|fixed minus {b}" for b in ("encoder", "adamic_adar", "random")}
     assert "x0 MSE" in summary["training"]["fixed"]["epoch_selected_by"]
     saved = tomllib.loads((run / "config_diffusion.toml").read_text())
-    assert saved["model"] == {"kind": "direct", "direct_t": 999}
+    assert saved["model"] == {"kind": "direct", "direct_t": 999, "loss": "x0_mse"}
     (run / "summary.json").unlink()
     again = _run(SCRIPT, args + ["--resume"])
     assert again.returncode == 0, again.stdout[-2000:] + again.stderr[-3000:]

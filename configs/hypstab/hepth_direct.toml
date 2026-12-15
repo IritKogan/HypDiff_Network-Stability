@@ -7,6 +7,7 @@
 kind = "direct"
 direct_t = 999                           # [Claude] [NO SOURCE] the last step = "the input says nothing about the target";
                                          # constant in training and in repair
+loss = "x0_mse"                          # "x0_mse" | "candidate_ranking" (direct only, hepth_direct_rank.toml)
 
 [communities]
 # K-means on the CONDITION encoding only; k = min(rule k, distinct points) [second chat 2026-12-14]
@@ -47,6 +48,7 @@ seed = 20261219
 [examples]
 train_max_centres_per_damage = 10        # as the GPU pilot
 val_max_centres_per_damage = 10          # as the GPU pilot
+evaluate_train = false
 
 [sampling]
 # the direct model has no chain: t_stars, clip_options and noise_seed are NOT used; selection_level is
