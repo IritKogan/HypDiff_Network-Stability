@@ -28,6 +28,12 @@ x0_hat to [-1, 1] if chosen, decode the final x0_hat: points = expmap_mu(x0_hat 
 logit of the frozen decoder on the centre's candidates; add k = min(m, candidates) pairs (hepth_encoder.evaluate).
 Noise-only twin: the same chain with x0_hat = x_t / a_t (no network).
 
+DIRECT MODEL (model.kind = "direct"; students + second chat 2026-12-15): the comparable model WITHOUT diffusion. The
+same network, initial weights, batch order, loss, target x0, examples, candidates, decoder and early stopping, but the
+noisy input is all zeros and the time input is the constant model.direct_t / T, in training and in repair. One forward
+pass: x0_hat = f(0, c0, direct_t | visible edges). The target (hidden edges) is used only in the loss and in labelled
+error measures (latent_errors), never as an input.
+
 COMMUNITY CACHE: a partition is stored under a key = SHA-256 of everything it depends on (encoder file hash, feature
 and eigensolver settings, community settings incl. max_iter / seed / chunk size, the example's identity AND the bytes
 of its nodes, visible edges and features) -> another example, another damage, another encoder or other K-means
@@ -111,6 +117,32 @@ class PilotDiffusionSection:
             raise ConfigError("diffusion: timesteps >= 2, radial_delta >= 0, angular_noise folded / gaussian")
 
 
+MODEL_KINDS = ("diffusion", "direct")
+
+
+@dataclass(frozen=True)
+class PilotModelSection:
+    kind: str                   # "diffusion" | "direct" (no noise, one forward pass)
+    direct_t: int               # direct only: the constant diffusion step given to the network
+
+    def validate(self) -> None:
+        if self.kind not in MODEL_KINDS:
+            raise ConfigError(f"model.kind must be one of {MODEL_KINDS}")
+        if self.direct_t < 0:
+            raise ConfigError("model.direct_t >= 0")
+
+
+@dataclass(frozen=True)
+class PilotComparisonSection:
+    bootstrap_samples: int      # paired bootstrap over whole windows (and, for comparison, over damages)
+    bootstrap_seed: int
+    interval: float             # e.g. 0.95
+
+    def validate(self) -> None:
+        if self.bootstrap_samples < 1 or self.bootstrap_seed < 0 or not 0 < self.interval < 1:
+            raise ConfigError("comparison: bootstrap_samples >= 1, bootstrap_seed >= 0, 0 < interval < 1")
+
+
 @dataclass(frozen=True)
 class PilotDenoiserSection:
     width: int
@@ -177,11 +209,13 @@ class OracleCheckSection:
 
 @dataclass(frozen=True)
 class DiffusionPilotConfig:
+    model: PilotModelSection
     communities: PilotCommunitiesSection
     diffusion: PilotDiffusionSection
     denoiser: PilotDenoiserSection
     examples: PilotExamplesSection
     sampling: PilotSamplingSection
+    comparison: PilotComparisonSection
     oracle_check: OracleCheckSection
 
     def validate(self) -> None:
@@ -190,6 +224,8 @@ class DiffusionPilotConfig:
         if max(self.sampling.t_stars) >= self.diffusion.timesteps:
             raise ConfigError("sampling.t_stars must be < diffusion.timesteps")
         schedule_of(self).check_t_star(max(self.sampling.t_stars))
+        if self.model.direct_t >= self.diffusion.timesteps:
+            raise ConfigError("model.direct_t must be < diffusion.timesteps")
 
     def check_against(self, base: H.HepthConfig) -> None:
         """Consistency with the encoder run's config (data, damages, examples come from there)."""
@@ -530,10 +566,25 @@ def noisy(lat: BatchLatents, t: np.ndarray, schedule: DiffusionSchedule, generat
     return x_t, t_node.to(lat.x0.dtype) / schedule.timesteps
 
 
+def direct_input(lat: BatchLatents, cfg: DiffusionPilotConfig) -> tuple[Tensor, Tensor]:
+    """The direct model's constant inputs: zeros in place of x_t and the per-node direct_t / T. Reads neither the
+    target nor any random number."""
+    n = lat.c0.shape[0]
+    return torch.zeros_like(lat.c0), torch.full((n,), cfg.model.direct_t / cfg.diffusion.timesteps,
+                                                device=lat.c0.device, dtype=lat.c0.dtype)
+
+
+def network_input(lat: BatchLatents, count: int, cfg, schedule, t_rng, generator) -> tuple[Tensor, Tensor]:
+    """(x_t, t / T) of a training / validation batch of ``count`` examples for the configured model kind."""
+    if cfg.model.kind == "direct":
+        return direct_input(lat, cfg)
+    t = t_rng.integers(0, schedule.timesteps, size=count)
+    return noisy(lat, t, schedule, generator, cfg.diffusion.angular_noise)
+
+
 def diffusion_loss(denoiser, model, examples, idx, parts, cfg, base, schedule, t_rng, generator, device) -> Tensor:
     lat = batch_latents(model, examples, idx, parts, base, device, with_target=True)
-    t = t_rng.integers(0, schedule.timesteps, size=len(idx))
-    x_t, t_norm = noisy(lat, t, schedule, generator, cfg.diffusion.angular_noise)
+    x_t, t_norm = network_input(lat, len(idx), cfg, schedule, t_rng, generator)
     adj = visible_block_adjacency(examples, idx, lat.offsets, device)
     return F.mse_loss(denoiser(x_t, lat.c0, t_norm, adj), lat.x0)
 
@@ -571,8 +622,7 @@ def validation_metrics(denoiser, model, examples, parts, cfg, base, schedule, de
     counts = dict.fromkeys(NODE_SETS, 0)
     for idx in HE.batches(examples, np.arange(len(examples)), cfg.denoiser.batch_max_nodes):
         lat = batch_latents(model, examples, idx, parts, base, device, with_target=True)
-        t = t_rng.integers(0, schedule.timesteps, size=len(idx))
-        x_t, t_norm = noisy(lat, t, schedule, generator, cfg.diffusion.angular_noise)
+        x_t, t_norm = network_input(lat, len(idx), cfg, schedule, t_rng, generator)
         adj = visible_block_adjacency(examples, idx, lat.offsets, device)
         pred = denoiser(x_t, lat.c0, t_norm, adj)
         per = {"val_loss": (pred - lat.x0) ** 2, "val_identity": (lat.c0 - lat.x0) ** 2,
@@ -663,6 +713,8 @@ def train_denoiser(model, train_ex, train_parts, val_ex, val_parts, rule: str, c
     denoiser.load_state_dict(best_state)
     denoiser.eval()
     return denoiser, {"rule": rule, "history": history, "best_epoch": best_epoch, "best_val_loss": best,
+                      "epoch_selected_by": "lowest val_loss_all = x0 MSE over all nodes of the validation examples at "
+                                           "the primary level (NOT the recovery rate)",
                       "train_examples_used": int(len(usable)),
                       "train_examples_without_candidates_skipped": int(len(train_ex) - len(usable)),
                       "train_examples_without_covered_positive": int(sum((e.ex.label == 1).sum() == 0
@@ -677,6 +729,69 @@ def sample_seed(cfg: DiffusionPilotConfig, e: HE.Example) -> int:
     """Start noise of one example: the same for every method, rule, t* and clip setting (paired)."""
     return int(np.random.SeedSequence([cfg.sampling.noise_seed, SAMPLE_STREAM, e.window, H.ATTACKS.index(e.attack),
                                        e.series, int(round(e.level * 1000)), int(e.ex.centre)]).generate_state(1)[0])
+
+
+def _decode(x0_hat: Tensor, raw: Tensor, lat: BatchLatents, examples, idx, model, base, out: list, info: list) -> None:
+    """Fill ``out`` (candidate logits) and ``info`` (size of the correction) for one batch; ``raw`` = x0_hat before
+    clipping."""
+    device = x0_hat.device
+    points = to_ball(x0_hat, lat, base)
+    for j, i in enumerate(idx):
+        pairs = torch.as_tensor(examples[i].ex.candidates.astype(np.int64) + lat.offsets[j], device=device)
+        out[i] = model.edge_logits(points, pairs).cpu().numpy().astype(np.float64) if len(pairs) \
+            else np.zeros(0)
+        sl = slice(lat.offsets[j], lat.offsets[j + 1])
+        corr = (x0_hat[sl] - lat.c0[sl]) ** 2
+        ex = examples[i].ex
+        sets = node_sets(examples, [i], np.array([0, sl.stop - sl.start]))
+        info[i] = {"max_abs_x0_hat_final": float(raw[sl].abs().max()),
+                   "clipped_share_final": float((raw[sl].abs() > 1).float().mean()),
+                   "degenerate_std": lat.degenerate[j],
+                   **{f"correction_ms_{name}": float(corr[torch.as_tensor(rows, dtype=torch.long,
+                                                                          device=corr.device)].mean())
+                      if len(rows) else float("nan") for name, rows in sets.items()}}
+
+
+@torch.no_grad()
+def direct_scores(denoiser, model, examples, parts, cfg: DiffusionPilotConfig, base: H.HepthConfig,
+                  device) -> tuple[list[np.ndarray], list[dict]]:
+    """The direct model's candidate logits and per-example correction sizes (as sample_scores): one forward pass from
+    the condition; the target is not computed."""
+    out: list[np.ndarray | None] = [None] * len(examples)
+    info: list[dict | None] = [None] * len(examples)
+    denoiser.eval()
+    for idx in HE.batches(examples, np.arange(len(examples)), cfg.denoiser.batch_max_nodes):
+        lat = batch_latents(model, examples, idx, parts, base, device, with_target=False)
+        x_in, t_norm = direct_input(lat, cfg)
+        x0_hat = denoiser(x_in, lat.c0, t_norm, visible_block_adjacency(examples, idx, lat.offsets, device))
+        _decode(x0_hat, x0_hat, lat, examples, idx, model, base, out, info)
+    return out, info
+
+
+@torch.no_grad()
+def latent_errors(denoiser, model, examples, parts, cfg: DiffusionPilotConfig, base: H.HepthConfig, device) -> dict:
+    """DIAGNOSTIC of the direct model (uses the hidden edges, never an input). Per "attack|level" and node set:
+    model = x0 MSE of the network, condition = x0 MSE of returning the condition (= the encoder), correction = mean
+    square of what the network added; every value = sum of squares / number of coordinates."""
+    sums: dict[str, dict[str, float]] = {}
+    denoiser.eval()
+    for idx in HE.batches(examples, np.arange(len(examples)), cfg.denoiser.batch_max_nodes):
+        lat = batch_latents(model, examples, idx, parts, base, device, with_target=True)
+        x_in, t_norm = direct_input(lat, cfg)
+        pred = denoiser(x_in, lat.c0, t_norm, visible_block_adjacency(examples, idx, lat.offsets, device))
+        per = {"model": (pred - lat.x0) ** 2, "condition": (lat.c0 - lat.x0) ** 2, "correction": (pred - lat.c0) ** 2}
+        for j, i in enumerate(idx):
+            e = examples[i]
+            acc = sums.setdefault(f"{e.attack}|{e.level}", {})
+            sl = slice(lat.offsets[j], lat.offsets[j + 1])
+            for name, rows in node_sets(examples, [i], np.array([0, sl.stop - sl.start])).items():
+                r = torch.as_tensor(rows, dtype=torch.long, device=pred.device)
+                for kind, v in per.items():
+                    acc[f"{kind}_{name}"] = acc.get(f"{kind}_{name}", 0.0) + float(v[sl][r].sum())
+                acc[f"n_{name}"] = acc.get(f"n_{name}", 0) + len(rows) * pred.shape[1]
+    return {key: {f"{kind}_{name}": acc[f"{kind}_{name}"] / acc[f"n_{name}"] if acc[f"n_{name}"] else float("nan")
+                  for kind in ("model", "condition", "correction") for name in NODE_SETS}
+            for key, acc in sums.items()}
 
 
 @torch.no_grad()
@@ -715,21 +830,7 @@ def sample_scores(denoiser, model, examples, parts, cfg: DiffusionPilotConfig, b
             if step > 0:
                 a_prev, s_prev = schedule.coefficients(t - 1, x_t.dtype)
                 x_t = a_prev * x0_hat + s_prev * (x_t - a * x0_hat) / s
-        points = to_ball(x0_hat, lat, base)
-        for j, i in enumerate(idx):
-            pairs = torch.as_tensor(examples[i].ex.candidates.astype(np.int64) + lat.offsets[j], device=device)
-            out[i] = model.edge_logits(points, pairs).cpu().numpy().astype(np.float64) if len(pairs) \
-                else np.zeros(0)
-            sl = slice(lat.offsets[j], lat.offsets[j + 1])
-            corr = (x0_hat[sl] - lat.c0[sl]) ** 2
-            ex = examples[i].ex
-            sets = node_sets(examples, [i], np.array([0, sl.stop - sl.start]))
-            info[i] = {"max_abs_x0_hat_final": float(raw[sl].abs().max()),
-                       "clipped_share_final": float((raw[sl].abs() > 1).float().mean()),
-                       "degenerate_std": lat.degenerate[j],
-                       **{f"correction_ms_{name}": float(corr[torch.as_tensor(rows, dtype=torch.long,
-                                                                              device=corr.device)].mean())
-                          if len(rows) else float("nan") for name, rows in sets.items()}}
+        _decode(x0_hat, raw, lat, examples, idx, model, base, out, info)
         if (b + 1) % 20 == 0 or b + 1 == len(groups):
             log(f"[sample {label}] batch {b + 1}/{len(groups)}, {time.time() - started:.0f} s")
     return out, info
@@ -893,3 +994,99 @@ def agreement(rows_a: list[dict], rows_b: list[dict]) -> dict:
         same_edges += ka.shape == kb.shape and bool(np.array_equal(ka, kb))
     n = max(len(rows_a), 1)
     return {"examples": len(rows_a), "same_correct_count": same_count / n, "same_added_edges": same_edges / n}
+
+
+def _aligned(rows: list[dict], method_a: str, method_b: str) -> list[tuple[dict, dict]]:
+    key = lambda r: (r["window"], r["attack"], r["level"], r["series"], r["centre"])          # noqa: E731
+    a = {key(r): r for r in rows if r["method"] == method_a}
+    b = {key(r): r for r in rows if r["method"] == method_b}
+    if not a or set(a) != set(b):
+        raise ValueError(f"{method_a} and {method_b} were not evaluated on the same examples")
+    return [(a[k], b[k]) for k in sorted(a)]
+
+
+def repair_similarity(rows: list[dict], method_a: str, method_b: str) -> dict:
+    """Per "attack|level": how alike the REALISED repairs of two methods are. Examples where nothing can be added
+    (k = 0) are identical by construction: left out and counted."""
+    groups: dict[str, list] = {}
+    for a, b in _aligned(rows, method_a, method_b):
+        groups.setdefault(f"{a['attack']}|{a['level']}", []).append((a, b))
+    out = {}
+    for name, pairs in groups.items():
+        used = [(set(a["added_keys"]), set(b["added_keys"])) for a, b in pairs if a["k"] > 0]
+        out[name] = {"examples": len(used), "examples_k0_left_out": len(pairs) - len(used),
+                     "same_added_edges": float(np.mean([a == b for a, b in used])) if used else float("nan"),
+                     "mean_jaccard": float(np.mean([len(a & b) / len(a | b) for a, b in used])) if used
+                     else float("nan")}
+    return out
+
+
+HIT_KINDS = {"expected": "expected_hits", "realised": "realised_hits"}
+BOOTSTRAP_UNITS = ("window", "damage")
+
+
+def paired_bootstrap(rows: list[dict], method_a: str, method_b: str, section: PilotComparisonSection) -> dict:
+    """Per "attack|level" and hit kind (expected = mean over ties, realised = the repair actually made): recovery
+    (hits / removed citations) of a minus b, the difference in every window, and a percentile interval per unit, both
+    methods always on the same resample (second chat 2026-12-15):
+      window   whole windows with all their damages - the interval to read; damages of a window share their graph
+      damage   (window, series) as if independent - too narrow, reported for comparison only
+    The pilot has only a few windows (six in the validation period), so the window interval is itself rough."""
+    groups: dict[str, dict] = {}
+    for a, b in _aligned(rows, method_a, method_b):
+        d = groups.setdefault(f"{a['attack']}|{a['level']}", {}).setdefault((a["window"], a["series"]), np.zeros(3))
+        d += [a["expected_hits"] - b["expected_hits"], a["realised_hits"] - b["realised_hits"], a["m"]]
+    tail = 50 * (1 - section.interval)
+    out = {}
+    for name, damages in groups.items():
+        windows: dict[int, np.ndarray] = {}
+        for (w, _), d in sorted(damages.items()):
+            windows[w] = windows.get(w, np.zeros(3)) + d
+        units = {"window": np.array(list(windows.values())), "damage": np.array([damages[k] for k in sorted(damages)])}
+        block = {}
+        for col, kind in enumerate(HIT_KINDS):
+            total = units["window"].sum(axis=0)
+            per_window = {int(w): float(d[col] / max(d[2], 1)) for w, d in windows.items()}
+            block[kind] = {"difference": float(total[col] / max(total[2], 1)), "per_window": per_window,
+                           "windows_a_higher": sum(v > 0 for v in per_window.values()), "windows": len(per_window)}
+            for unit, v in units.items():
+                rng = np.random.default_rng(section.bootstrap_seed)
+                pick = v[rng.integers(0, len(v), size=(section.bootstrap_samples, len(v)))].sum(axis=1)
+                low, high = np.percentile(pick[:, col] / np.maximum(pick[:, 2], 1), [tail, 100 - tail])
+                block[kind][unit] = {"low": float(low), "high": float(high), "units": len(v)}
+        out[name] = block
+    return out
+
+
+EDGE_STATUS = {1: "recovered", 0: "negative", -1: "neutral"}
+
+
+def added_edges_table(rows: list[dict], examples: list[HE.Example]) -> list[dict]:
+    """One line per edge added in a realised repair, with its evaluation label as ``status``: "recovered" = one of the
+    centre's removed citations; "negative" = a true non-edge; "neutral" = undecidable by our definition (another
+    owner's hidden citation or an uncertain pair), NOT a wrong edge. ``rows`` = one method's rows, in the order of
+    ``examples``."""
+    out = []
+    for r, e in zip(rows, examples, strict=True):
+        c = e.ex.candidates
+        keys = H.undirected_keys(e.ex.nodes[c[:, 0]], e.ex.nodes[c[:, 1]], e.node_count)
+        label = dict(zip(keys.tolist(), e.ex.label.tolist()))
+        for key in r["added_keys"]:
+            u, v = divmod(int(key), e.node_count)
+            out.append({"method": r["method"], "window": r["window"], "attack": r["attack"], "level": r["level"],
+                        "series": r["series"], "centre": r["centre"], "u": u, "v": v,
+                        "status": EDGE_STATUS[int(label[int(key)])]})
+    return out
+
+
+def untrained_check(model, examples, parts, cfg: DiffusionPilotConfig, base: H.HepthConfig, device,
+                    tie_seed: int) -> dict:
+    """The UNTRAINED direct model returns the condition, so it should repair as the encoder does. Scores are compared
+    numerically (tangent map and back: close, not bit-equal) and the realised repairs edge by edge."""
+    scores, _ = direct_scores(build_denoiser(base.encoder.dim, cfg).to(device), model, examples, parts, cfg, base,
+                              device)
+    encoder = HE.model_scores(model, examples, base, device, cfg.denoiser.batch_max_nodes)
+    rows = HE.evaluate(examples, scores, tie_seed, "untrained") + HE.evaluate(examples, encoder, tie_seed, "encoder")
+    return {"max_abs_score_difference": max((float(np.abs(a - b).max()) for a, b in zip(scores, encoder) if len(a)),
+                                            default=0.0),
+            "repairs": repair_similarity(rows, "untrained", "encoder")}

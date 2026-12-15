@@ -4,6 +4,10 @@
 # unknown keys are rejected; both resolved files are saved with every run.
 # Source tags: [students], [second chat], [Claude], [paper] HypDiff, [NO SOURCE].
 
+[model]
+kind = "diffusion"                       # "diffusion" | "direct" (hepth_direct.toml)
+direct_t = 999                           # direct only; not used by the diffusion
+
 [communities]
 # K-means on the CONDITION encoding only; k = min(rule k, distinct points) [second chat 2026-12-14]
 rules = ["fixed", "per_size_capped"]     # both compared in the pilot; chosen by validation recovery
@@ -49,6 +53,11 @@ t_stars = [100, 300, 600]                # [NO SOURCE] pilot grid; a_999 ~ 0.39 
 clip_options = [false, true]             # [second chat 2026-12-14] clip x0_hat to [-1, 1] on vs off
 noise_seed = 20261220
 selection_level = 0.3                    # [students] the primary level, as the encoder's early stopping
+
+[comparison]
+bootstrap_samples = 2000                 # paired bootstrap over whole windows; number as the PROTEINS runs
+bootstrap_seed = 20261221
+interval = 0.95
 
 [oracle_check]
 # oracle_target ONLY (decode the encoding of the graph WITH the centre's hidden citations), before any community /

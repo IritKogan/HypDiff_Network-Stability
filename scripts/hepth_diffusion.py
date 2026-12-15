@@ -1,6 +1,9 @@
 """HepTh pilot: conditional latent diffusion on the frozen recovery encoder, compared on the SAME validation examples
 with the encoder, its noise-only twin, Adamic-Adar, common neighbours and random. Never reads a test window.
 
+With model.kind = "direct" (configs/hypstab/hepth_direct.toml) the same script trains and evaluates the DIRECT model:
+no noise, no start_gap, no noise-only twin; method name "direct|<rule>". Default run folder: ..._direct.
+
 Usage (from the repository root):
     python scripts/hepth_diffusion.py --config configs/hypstab/hepth_diffusion.toml --encoder-run DIR
         [--edges PATH] [--run-dir DIR]
@@ -23,7 +26,8 @@ Phases (each resumable; progress printed):
      edges); parts in eval_parts/ (resume skips finished ones)
   6. selection (best mean-over-attacks validation recovery at sampling.selection_level) and the holdout series:
      the selected setting, its noise-only twin and the baselines
-  7. evaluation.csv, evaluation_holdout.csv, pe.csv, summary.json (written LAST)
+  7. evaluation.csv, evaluation_holdout.csv, pe.csv, added_edges.csv.gz (every edge added by every method:
+     recovered / negative / neutral), summary.json (written LAST)
 """
 
 from __future__ import annotations
@@ -110,7 +114,8 @@ def main() -> None:
         raw["denoiser"]["max_epochs"], raw["denoiser"]["patience"] = 2, 2
     cfg = HD.pilot_config_from_dict(ES.apply_overrides(raw, args.set))
     cfg.check_against(base)
-    run_dir = Path(args.run_dir or Path(base.run.output_root) / f"{base.run.name}_diffusion{'_smoke' if args.smoke else ''}")
+    direct = cfg.model.kind == "direct"
+    run_dir = Path(args.run_dir or Path(base.run.output_root) / f"{base.run.name}_{cfg.model.kind}{'_smoke' if args.smoke else ''}")
     run_dir.mkdir(parents=True, exist_ok=True)
     if (run_dir / "summary.json").exists():
         raise SystemExit(f"{run_dir} holds a finished run; choose another --run-dir")
@@ -209,9 +214,19 @@ def main() -> None:
 
     # ---- 3. start gap (diagnostic)
     gap_rows = []
-    for rule in cfg.communities.rules:
+    for rule in () if direct else cfg.communities.rules:
         gap_rows += HD.start_gap(model, sets["validation"], parts[(rule, "validation")], rule, cfg, base, device)
-    pd.DataFrame(gap_rows).to_csv(run_dir / "start_gap.csv", index=False)
+    if not direct:
+        pd.DataFrame(gap_rows).to_csv(run_dir / "start_gap.csv", index=False)
+
+    untrained = {}                                  # direct model before training = the encoder? scores and edges
+    for rule in cfg.communities.rules if direct else ():
+        untrained[rule] = HD.untrained_check(model, sets["validation"], parts[(rule, "validation")], cfg, base, device,
+                                             base.encoder_training.tie_seed)
+        for key, v in untrained[rule]["repairs"].items():
+            log(f"UNTRAINED {rule} vs encoder {key}: same added edges {v['same_added_edges']:.3f}, Jaccard "
+                f"{v['mean_jaccard']:.3f} ({v['examples']} examples); largest score difference over all "
+                f"{untrained[rule]['max_abs_score_difference']:.2e}")
 
     # ---- 4. denoisers
     t2 = time.time()
@@ -291,9 +306,15 @@ def main() -> None:
         return method_rows(group, name, lambda: HD.sample_scores(den, model, sets[group], parts[(rule, group)], cfg,
                                                                  base, t_star, clip, device, log, name))
 
+    def direct_rows(group: str, rule: str) -> list[dict]:
+        return method_rows(group, f"direct|{rule}", lambda: HD.direct_scores(
+            denoisers[rule], model, sets[group], parts[(rule, group)], cfg, base, device))
+
     t3 = time.time()
     rows = baselines("validation")
-    for rule in cfg.communities.rules:
+    for rule in cfg.communities.rules if direct else ():
+        rows += direct_rows("validation", rule)
+    for rule in () if direct else cfg.communities.rules:
         for t_star in cfg.sampling.t_stars:
             for clip in cfg.sampling.clip_options:
                 for kind in ("diffusion", "noise_only"):
@@ -303,9 +324,9 @@ def main() -> None:
         by_method.setdefault(r["method"], []).append(r)
     agreements = {}                                 # realised repairs: same count vs exactly the same edges
     for name in sorted(by_method):
-        if name.startswith(("diffusion|", "noise_only|")):
+        if name.startswith(("direct|", "diffusion|", "noise_only|")):
             agreements[f"{name} vs encoder"] = HD.agreement(by_method[name], by_method["encoder"])
-    for rule in cfg.communities.rules:
+    for rule in () if direct else cfg.communities.rules:
         for clip in cfg.sampling.clip_options:
             for kind in ("diffusion", "noise_only"):
                 ts = cfg.sampling.t_stars
@@ -315,9 +336,12 @@ def main() -> None:
     for k, v in agreements.items():
         log(f"[agreement] {k}: same number correct {v['same_correct_count']:.3f}, same added edges "
             f"{v['same_added_edges']:.3f}")
-    selected, selection = HD.select_setting(rows, "diffusion|", cfg.sampling.selection_level)
-    _, rule, t_tag, clip_tag = selected.split("|")
-    sel = (rule, int(t_tag[1:]), bool(int(clip_tag[4:])))
+    selected, selection = HD.select_setting(rows, f"{cfg.model.kind}|", cfg.sampling.selection_level)
+    if direct:
+        sel_rule = selected.split("|")[1]
+    else:
+        _, sel_rule, t_tag, clip_tag = selected.split("|")
+        sel = (sel_rule, int(t_tag[1:]), bool(int(clip_tag[4:])))
     log(f"[selection] {selected} (mean over attacks at {cfg.sampling.selection_level}: expected "
         f"{selection[selected]['expected']:.4f}, realised repair {selection[selected]['realised']:.4f})")
     seconds["evaluation_validation"] = time.time() - t3
@@ -325,7 +349,9 @@ def main() -> None:
     if "holdout" in sets:
         t4 = time.time()
         holdout_rows = baselines("holdout")
-        for kind in ("diffusion", "noise_only"):
+        if direct:
+            holdout_rows += direct_rows("holdout", sel_rule)
+        for kind in () if direct else ("diffusion", "noise_only"):
             holdout_rows += diffusion_rows("holdout", kind, *sel)
         seconds["evaluation_holdout"] = time.time() - t4
     memory["cuda_peak_mb_evaluation"] = overall_cuda_peak(method_seconds)    # max over methods (None on CPU)
@@ -340,22 +366,37 @@ def main() -> None:
     for method in sorted({r["method"] for r in rows}):
         pe_rows += HE.pe_table([r for r in rows if r["method"] == method], sets["validation"])
     pd.DataFrame(pe_rows).to_csv(run_dir / "pe.csv", index=False)
-    sel_twin = HD.setting_name("noise_only", *sel)
+    sel_twin = None if direct else HD.setting_name("noise_only", *sel)
+    references = [b for b in ("encoder", "adamic_adar", "random", sel_twin) if b]
+    groups = [(name, rs) for name, rs in (("validation", rows), ("holdout", holdout_rows)) if rs]
+    added = []
+    for name, rs in groups:
+        for method in sorted({r["method"] for r in rs}):
+            table = HD.added_edges_table([r for r in rs if r["method"] == method], sets[name])
+            added += [{"group": name, **line} for line in table]
+    pd.DataFrame(added).to_csv(run_dir / "added_edges.csv.gz", index=False)
+    bootstrap = {name: {f"{selected} minus {b}": HD.paired_bootstrap(rs, selected, b, cfg.comparison)
+                        for b in references} for name, rs in groups}
+    similarity = {name: {f"{selected} vs encoder": HD.repair_similarity(rs, selected, "encoder")}
+                  for name, rs in groups}
+    errors = {name: HD.latent_errors(denoisers[sel_rule], model, sets[name], parts[(sel_rule, name)], cfg, base, device)
+              for name, _ in groups} if direct else None
     paired = {}
     for name, rs in (("validation", rows), ("holdout", holdout_rows)):
         if rs:
             paired[name] = {f"{selected} minus {b}": HE.paired_by_window(rs, selected, b)
-                            for b in ("encoder", "adamic_adar", sel_twin)}
+                            for b in references}
     summary = {"selected": selected, "selection_scores": selection, "training": training,
                "communities": {"partitions": len(records), "flagged_accepted": len(flagged)},
                "start_gap_median": {f"{r}|{part}|{metric}": float(np.nanmedian([g[metric.format(part=part)]
                                                                                  for g in gap_rows if g["rule"] == r]))
-                                    for r in cfg.communities.rules for part in ("centre", "candidates", "all")
+                                    for r in (() if direct else cfg.communities.rules) for part in ("centre", "candidates", "all")
                                     for metric in ["zero_noise_share_{part}"]
                                     + [f"offset_ratio_{{part}}_t{t}" for t in cfg.sampling.t_stars]
                                     + [f"offset_zero_noise_{{part}}_t{t}" for t in cfg.sampling.t_stars]},
                "results": ES.summarise(rows), "results_holdout": ES.summarise(holdout_rows) if holdout_rows else None,
-               "paired": paired, "memory": memory, "seconds": seconds,
+               "paired": paired, "paired_bootstrap": bootstrap, "repair_similarity": similarity,
+               "latent_errors": errors, "untrained_check": untrained or None, "memory": memory, "seconds": seconds,
                "seconds_per_method": method_seconds,
                "agreement_validation": agreements,
                "note": "oracle_target decodes the encoding of the TARGET graph (uses the hidden edges): a diagnostic "
@@ -364,7 +405,8 @@ def main() -> None:
     level = cfg.sampling.selection_level
     for key, value in summary["results"].items():
         if key.endswith(f"|{level}") and (key.split("|")[0] in ("encoder", "adamic_adar", "oracle_target", "random")
-                                          or key.startswith(selected + "|") or key.startswith(sel_twin + "|")):
+                                          or key.startswith(selected + "|")
+                                          or (sel_twin and key.startswith(sel_twin + "|"))):
             log(f"{key:<55} recovery {value['recovery_expected']:.3f} (realised {value['recovery_realised']:.3f})")
     for name, block in paired.items():
         for comparison, values in block.items():
@@ -372,6 +414,26 @@ def main() -> None:
                 if key.endswith(f"|{level}"):
                     log(f"PAIRED {name} {comparison} {key}: {v['pooled_difference']:+.3f} "
                         f"(higher in {v['windows_a_higher']}/{v['windows']} windows)")
+    for name, block in bootstrap.items():
+        for comparison, values in block.items():
+            for key, v in values.items():
+                if key.endswith(f"|{level}"):
+                    for kind, x in v.items():
+                        log(f"BOOTSTRAP {name} {comparison} {key} {kind}: {x['difference']:+.3f}, whole windows "
+                            f"[{x['window']['low']:+.3f}, {x['window']['high']:+.3f}], higher in "
+                            f"{x['windows_a_higher']}/{x['windows']} windows")
+    for name, block in similarity.items():
+        for key, v in block[f"{selected} vs encoder"].items():
+            if key.endswith(f"|{level}"):
+                log(f"SIMILARITY {name} {selected} vs encoder {key}: same added edges {v['same_added_edges']:.3f}, "
+                    f"Jaccard {v['mean_jaccard']:.3f} ({v['examples']} examples, {v['examples_k0_left_out']} with k = 0 "
+                    f"left out)")
+    for name, block in (errors or {}).items():
+        for key, v in block.items():
+            if key.endswith(f"|{level}"):
+                log(f"MSE {name} {key}: " + "; ".join(
+                    f"{part} model {v[f'model_{part}']:.5f} / condition {v[f'condition_{part}']:.5f} / correction "
+                    f"{v[f'correction_{part}']:.2e}" for part in HD.NODE_SETS))
     log(f"seconds {seconds}; memory {memory}")
     log(f"done -> {run_dir}")
 

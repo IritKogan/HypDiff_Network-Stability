@@ -1,0 +1,69 @@
+# hypstab - HepTh DIRECT MODEL (students + second chat 2026-12-15): the comparable model WITHOUT diffusion.
+# Train + validation only, never test. Run with scripts/hepth_diffusion.py --config configs/hypstab/hepth_direct.toml.
+# Same network, target, loss, examples, candidates and decoder as the GPU diffusion pilot (abc100c: k = 3, 10 centres
+# per damage, 200 epochs); the noisy input is zeros and t is constant. Source notes: hepth_diffusion.toml.
+
+[model]
+kind = "direct"
+direct_t = 999                           # [Claude] [NO SOURCE] the last step = "the input says nothing about the target";
+                                         # constant in training and in repair
+
+[communities]
+# K-means on the CONDITION encoding only; k = min(rule k, distinct points) [second chat 2026-12-14]
+rules = ["fixed"]                        # as the GPU pilot
+fixed_k = 3                              # upstream HypDiff graph collections
+per_size = 20
+cap = 20
+chunk_size = 1024
+max_iter = 300                           # [students + second chat 2026-12-14] largest validation neighbourhood
+                                         # (8,723 nodes, k = 20) did not converge in 100 iterations, converged after
+                                         # 180; 23 % of its nodes changed community (ARI 0.60). ONE case checked.
+frechet_steps = 100                      # hyperbolic_kmeans default
+frechet_tol = 1e-9                       # hyperbolic_kmeans default
+seed = 20261215
+accepted_failures = []                   # cache keys of CHECKED problematic partitions (not converged / empty
+                                         # community) that may be used [second chat 2026-12-14: per example, never
+                                         # global]. Any other one stops the run at once (community_failure.json gives
+                                         # its key); add the key after checking it, then --resume (this key changes no
+                                         # partition and may differ on resume)
+
+[diffusion]
+timesteps = 1000                         # [paper]
+radial_delta = 0.4                       # [paper]
+angular_noise = "folded"                 # [paper] App. C.1
+
+[denoiser]
+width = 256                              # [Claude] [NO SOURCE]
+layers = 4                               # [Claude] [NO SOURCE]
+output = "residual"                      # [Claude] x0_hat = c0 + f(...), zero-initialised: the untrained model returns
+                                         # the condition (the target differs from it only near the removed edges)
+learning_rate = 0.001                    # as the collection denoisers
+max_epochs = 200                         # [NO SOURCE]
+patience = 20                            # epochs without a lower validation x0 loss [NO SOURCE]
+batch_max_nodes = 60000                  # as encoder_training.batch_max_nodes
+grad_clip_norm = 10.0                    # as the encoder
+seed = 20261219
+
+[examples]
+train_max_centres_per_damage = 10        # as the GPU pilot
+val_max_centres_per_damage = 10          # as the GPU pilot
+
+[sampling]
+# the direct model has no chain: t_stars, clip_options and noise_seed are NOT used; selection_level is
+t_stars = [100, 300, 600]                # [NO SOURCE] pilot grid; a_999 ~ 0.39 at T = 1000, delta = 0.4
+clip_options = [false, true]             # [second chat 2026-12-14] clip x0_hat to [-1, 1] on vs off
+noise_seed = 20261220
+selection_level = 0.3                    # [students] the primary level, as the encoder's early stopping
+
+[comparison]
+bootstrap_samples = 2000                 # paired bootstrap over whole windows; number as the PROTEINS runs
+bootstrap_seed = 20261221
+interval = 0.95
+
+[oracle_check]
+# oracle_target ONLY (decode the encoding of the graph WITH the centre's hidden citations), before any community /
+# denoiser work [second chat 2026-12-14]; compared on the same examples with the encoder and Adamic-Adar
+groups = ["train", "validation", "holdout"]   # never test
+level = 0.3                              # [second chat] start at 30 %
+centres_per_damage = 10                  # [second chat] limited sample; time measured
+size_bins = [100, 500, 1000, 2500]       # neighbourhood sizes (nodes), as the community check
