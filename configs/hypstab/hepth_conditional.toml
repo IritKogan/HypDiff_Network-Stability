@@ -1,0 +1,76 @@
+# hypstab - HepTh CONDITIONAL DIFFUSION FROM NOISE with ranking + mse_weight * x0 MSE (plan 2026-12-16; students + second
+# chat). A variation BASED ON HypDiff. Train + validation, never test. Run with scripts/hepth_conditional.py and
+# --reference-run <direct combined run, same seed> --reference-run <direct ranking run, same seed>.
+# [communities] and [denoiser] = hepth_direct_combined.toml (tested).
+
+[model]
+loss = "ranking_plus_mse"
+mse_weight = 10.0                        # chosen for the DIRECT model (three seeds, 2026-12-16); kept fixed here, the balance
+                                         # of the two parts is recorded, not assumed
+
+[communities]
+# K-means on the CONDITION encoding only; k = min(rule k, distinct points) [second chat 2026-12-14]
+rules = ["fixed"]                        # as the GPU pilot
+fixed_k = 3                              # upstream HypDiff graph collections
+per_size = 20
+cap = 20
+chunk_size = 1024
+max_iter = 300                           # [students + second chat 2026-12-14] largest validation neighbourhood
+                                         # (8,723 nodes, k = 20) did not converge in 100 iterations, converged after
+                                         # 180; 23 % of its nodes changed community (ARI 0.60). ONE case checked.
+frechet_steps = 100                      # hyperbolic_kmeans default
+frechet_tol = 1e-9                       # hyperbolic_kmeans default
+seed = 20261215
+accepted_failures = []                   # cache keys of CHECKED problematic partitions (not converged / empty
+                                         # community) that may be used [second chat 2026-12-14: per example, never
+                                         # global]. Any other one stops the run at once (community_failure.json gives
+                                         # its key); add the key after checking it, then --resume (this key changes no
+                                         # partition and may differ on resume)
+
+[diffusion]
+timesteps = 1000                         # HypDiff paper
+radial_delta = 0.0                       # HypDiff 0.4; 0 so that the last step holds (almost) no signal: a_999 = 0.00635
+noise = "folded_gaussian"                # HypDiff's folded noise; Gaussian where the sign is 0 (HypDiff: no noise there)
+
+[denoiser]
+width = 256                              # [Claude] [NO SOURCE]
+layers = 4                               # [Claude] [NO SOURCE]
+output = "residual"                      # [Claude] x0_hat = c0 + f(...), zero-initialised: the untrained model returns
+                                         # the condition (the target differs from it only near the removed edges)
+learning_rate = 0.001                    # as the collection denoisers
+max_epochs = 200                         # [NO SOURCE]
+patience = 20                            # epochs without a lower validation x0 loss [NO SOURCE]
+batch_max_nodes = 60000                  # as encoder_training.batch_max_nodes
+grad_clip_norm = 10.0                    # as the encoder
+seed = 20261219
+
+[examples]
+train_max_centres_per_damage = 10        # as the direct runs
+val_max_centres_per_damage = 10
+
+[sampling]
+selection_level = 0.3
+noise_seed = 20261230                    # one start noise per damage for the results, fixed in advance [NO SOURCE]
+extra_noise_seeds = [20261231, 20261232]  # validation, primary level: dependence on the noise; never selected
+
+[epoch_choice]
+chain_steps = 10                         # [NO SOURCE]; compared with the full chain by epoch_check, never changed by it
+noise_seed = 20261229
+check_epochs = [1, 5, 10, 20]            # [NO SOURCE]; + the best epoch. [] = no check
+
+[diagnostics]
+steps = [999, 900, 700, 500, 300, 100, 50, 0]
+t_ranges = [0, 100, 300, 600, 1000]      # [NO SOURCE]
+start_different_share = 0.05             # [NO SOURCE]
+direction_seed = 20261228
+
+[comparison]
+bootstrap_samples = 2000
+bootstrap_seed = 20261221
+interval = 0.95
+practical_margin = 0.01                  # one percentage point: a screening threshold, NOT a proof of equivalence [our choice]
+
+[limits]
+hours_per_seed = 4.0                     # training + sampling, without the epoch check and the extra noise seeds [our choice]
+full_run_epochs = 200                    # = denoiser.max_epochs of a full run; a timing run is projected to it
+gpu_gb = 5.0                             # memory used on the device (all processes), as far as it was sampled [our choice]
