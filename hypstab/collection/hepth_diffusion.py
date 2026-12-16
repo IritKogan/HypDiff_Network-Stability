@@ -50,7 +50,7 @@ a proven need): batch loss = ranking loss (exactly as above) + model.mse_weight 
 nodes and coordinates, as the x0_mse model). Same examples as the ranking loss, in training AND in validation: best
 epoch = lowest val_combined_loss = val_rank_loss + mse_weight * val_mse_rankable, both over the rankable validation
 examples at the primary level. Both parts and the total are recorded every epoch; val_loss_all stays the x0 MSE over ALL
-of those validation examples, reported only. Choosing the weight: select_mse_weight (validation only).
+of those validation examples, reported only. Choosing the weight: select_mse_weight_over_seeds (validation only).
 
 COMMUNITY CACHE: a partition is stored under a key = SHA-256 of everything it depends on (encoder file hash, feature
 and eigensolver settings, community settings incl. max_iter / seed / chunk size, the example's identity AND the bytes
@@ -1317,3 +1317,70 @@ def select_mse_weight(reference: list[dict], candidates: dict[float, list[dict]]
     passing = [w for w in table if table[w]["passes"]]
     return {"level": level, "max_drop": max_drop, "required_weights": list(required_weights), "ranking_recovery": base,
             "weights": table, "partial_check": partial, "selected": max(passing) if passing and not partial else None}
+
+
+@dataclass(frozen=True)
+class WeightChoiceConfig:
+    """configs/hypstab/hepth_mse_weight_choice.toml: the rule of select_mse_weight_over_seeds."""
+
+    level: float
+    max_recovery_drop: float
+    mse_weights: tuple[float, ...]
+    training_seeds: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not 0 < self.level < 1 or not 0 <= self.max_recovery_drop < 1:
+            raise ConfigError("0 < level < 1 and 0 <= max_recovery_drop < 1")
+        for name, values in (("mse_weights", self.mse_weights), ("training_seeds", self.training_seeds)):
+            if not values or len(set(values)) != len(values):
+                raise ConfigError(f"{name}: at least one value, all distinct")
+        if not all(np.isfinite(w) and w > 0 for w in self.mse_weights):
+            raise ConfigError("mse_weights: finite, > 0")
+
+
+def load_weight_choice_config(path: str | Path) -> WeightChoiceConfig:
+    with open(path, "rb") as handle:
+        return _build(WeightChoiceConfig, tomllib.load(handle), prefix="")
+
+
+def select_mse_weight_over_seeds(reference: dict[int, list[dict]], candidates: dict[tuple[float, int], list[dict]],
+                                 rule: WeightChoiceConfig, partial: bool = False) -> dict:
+    """The rule fixed on 2026-12-16 before any weight result, on VALIDATION rows only. For every training seed, weight and
+    attack: drop = realised recovery of the pure ranking model minus that of the combined model WITH THE SAME SEED. A
+    weight passes when its drop averaged over the seeds is at most ``rule.max_recovery_drop`` in every attack; the largest
+    passing weight is selected, None when none passes. Every (weight, seed) run and every seed's ranking run must be
+    there (else refused, naming what is missing); rows are checked as in select_mse_weight. ``partial`` = a table over the
+    runs that exist, never a selection."""
+    wanted = {(w, s) for w in rule.mse_weights for s in rule.training_seeds}
+    extra = sorted(set(candidates) - wanted) + sorted(set(reference) - set(rule.training_seeds))
+    if extra:
+        raise ValueError(f"runs outside the rule (weight, seed): {extra}")
+    missing = [f"ranking model with seed {s}" for s in rule.training_seeds if s not in reference]
+    missing += [f"mse_weight {w:g} with seed {s}" for w, s in sorted(wanted - set(candidates))]
+    if missing and not partial:
+        raise ValueError("no finished run for: " + "; ".join(missing))
+    per_seed, weights = {}, {}
+    for s in rule.training_seeds:
+        runs = {w: candidates[w, s] for w in rule.mse_weights if (w, s) in candidates}
+        if s in reference and runs:
+            per_seed[s] = select_mse_weight(reference[s], runs, rule.level, rule.max_recovery_drop, rule.mse_weights,
+                                            partial=True)
+    if not per_seed:
+        raise ValueError("no seed has both a ranking run and a combined run")
+    identity = lambda rows: sorted((r["window"], r["attack"], r["level"], r["series"], r["centre"], r["m"])  # noqa: E731
+                                   for r in rows)
+    if len({str(identity(reference[s])) for s in per_seed}) != 1:
+        raise ValueError("the seeds were evaluated on different examples")
+    for w in rule.mse_weights:
+        seeds = {s: t["weights"][w] for s, t in per_seed.items() if w in t["weights"]}
+        if not seeds:
+            continue
+        mean = {a: float(np.mean([v["drop"][a] for v in seeds.values()])) for a in H.ATTACKS}
+        weights[w] = {"per_seed": {s: {"recovery": v["recovery"], "drop": v["drop"]} for s, v in seeds.items()},
+                      "mean_drop": mean, "passes": all(d <= rule.max_recovery_drop + 1e-12 for d in mean.values())}
+    passing = [w for w, v in weights.items() if v["passes"]]
+    return {"rule": {"level": rule.level, "max_recovery_drop": rule.max_recovery_drop,
+                     "mse_weights": list(rule.mse_weights), "training_seeds": list(rule.training_seeds)},
+            "ranking_recovery": {s: t["ranking_recovery"] for s, t in per_seed.items()}, "weights": weights,
+            "missing": missing, "partial_check": partial,
+            "selected": max(passing) if passing and not partial else None}

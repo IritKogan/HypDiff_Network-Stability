@@ -179,6 +179,65 @@ def test_weight_selection_refuses_incomplete_input():
         choose(one(ranking), {1.0: one(runs[1.0])}, partial=True)
 
 
+RULE = HD.WeightChoiceConfig(0.3, 0.01, WEIGHTS, (1, 2, 3))
+
+
+def _seeded(drops):
+    """Ranking hits 320 / 1000 per attack and seed; combined hits lower by drops[weight][seed] = (medium, random)."""
+    rows = lambda med, ran: _rows([med, 0], [ran, 0], removed=1000)                                    # noqa: E731
+    reference = {s: rows(320, 320) for s in (1, 2, 3)}
+    return reference, {(w, s): rows(320 - d[0], 320 - d[1]) for w, per in drops.items() for s, d in zip((1, 2, 3), per)}
+
+
+def test_weight_choice_over_seeds_uses_the_mean_paired_difference():
+    # rates are out of 2000 removed citations: a drop of 20 hits = 0.01
+    reference, runs = _seeded({1.0: [(0, 0)] * 3, 10.0: [(60, 0), (0, 0), (0, 60)],     # mean exactly 0.01: passes
+                               100.0: [(62, 0), (0, 0), (0, 0)]})                        # medium mean above 0.01: fails
+    out = HD.select_mse_weight_over_seeds(reference, runs, RULE)
+    assert out["selected"] == 10.0 and [out["weights"][w]["passes"] for w in WEIGHTS] == [True, True, False]
+    assert out["weights"][10.0]["per_seed"][1]["drop"]["medium_degree"] == pytest.approx(0.03)     # every seed reported
+    assert out["weights"][10.0]["mean_drop"]["medium_degree"] == pytest.approx(0.01)
+    # paired: each seed against its OWN ranking run
+    reference[2] = _rows([420, 0], [320, 0], removed=1000)
+    paired = HD.select_mse_weight_over_seeds(reference, runs, RULE)
+    assert paired["weights"][1.0]["per_seed"][2]["drop"]["medium_degree"] == pytest.approx(0.05)
+    assert paired["selected"] is None                                                    # nothing forced
+
+
+def test_weight_choice_over_seeds_needs_all_nine_runs():
+    reference, runs = _seeded({w: [(0, 0)] * 3 for w in WEIGHTS})
+    assert HD.select_mse_weight_over_seeds(reference, runs, RULE)["selected"] == 100.0
+    less = {k: v for k, v in runs.items() if k not in ((10.0, 2), (100.0, 3))}
+    with pytest.raises(ValueError, match="mse_weight 10 with seed 2; mse_weight 100 with seed 3"):
+        HD.select_mse_weight_over_seeds(reference, less, RULE)
+    with pytest.raises(ValueError, match="ranking model with seed 3"):
+        HD.select_mse_weight_over_seeds({s: reference[s] for s in (1, 2)}, runs, RULE)
+    with pytest.raises(ValueError, match="outside the rule"):
+        HD.select_mse_weight_over_seeds(reference, {**runs, (10.0, 4): runs[10.0, 1]}, RULE)
+    partial = HD.select_mse_weight_over_seeds(reference, less, RULE, partial=True)
+    assert partial["selected"] is None and len(partial["missing"]) == 2 and partial["partial_check"]
+    one = lambda rows: [r for r in rows if r["attack"] == "random"]                                    # noqa: E731
+    with pytest.raises(ValueError, match="no results for the medium_degree"):
+        HD.select_mse_weight_over_seeds({s: one(r) for s, r in reference.items()}, {k: one(r) for k, r in runs.items()}, RULE)
+    moved = [{**r, "centre": 9} for r in reference[3]]                                    # another seed, other examples
+    with pytest.raises(ValueError, match="different examples"):
+        HD.select_mse_weight_over_seeds({**reference, 3: moved}, {k: ([{**r, "centre": 9} for r in v] if k[1] == 3 else v)
+                                                                 for k, v in runs.items()}, RULE)
+
+
+def test_weight_choice_rule_file(tmp_path):
+    rule = HD.load_weight_choice_config(PILOT.with_name("hepth_mse_weight_choice.toml"))
+    combined, rank = HD.load_pilot_config(COMBINED), HD.load_pilot_config(RANK)
+    assert rule == HD.WeightChoiceConfig(0.3, 0.01, (1.0, 10.0, 100.0), (20261219, 20261222, 20261223))
+    assert rank.denoiser.seed in rule.training_seeds and rule.level == combined.sampling.selection_level
+    assert (rule.max_recovery_drop, rule.mse_weights) == (combined.comparison.max_recovery_drop,
+                                                          combined.comparison.mse_weight_candidates)
+    for bad in ((0.3, 0.01, (), (1,)), (0.3, 0.01, (1.0, 1.0), (1,)), (0.3, 0.01, (1.0,), (1, 1)), (0.3, -0.1, (1.0,), (1,)),
+                (0.3, 0.01, (0.0,), (1,)), (1.5, 0.01, (1.0,), (1,))):
+        with pytest.raises(ConfigError):
+            HD.WeightChoiceConfig(*bad)
+
+
 def test_scripts_compare_with_both_references_and_choose_the_weight(tmp_path):
     path, papers, rows = _write_synthetic(tmp_path)
     enc = _run(SCRIPT.with_name("hepth_encoder.py"), [
@@ -202,7 +261,7 @@ def test_scripts_compare_with_both_references_and_choose_the_weight(tmp_path):
         assert done.returncode == 0, done.stderr[-3000:]
     refs = ("--reference-run", str(tmp_path / "mse"), "--reference-run", str(tmp_path / "rank"))
     assert "two runs of direct_mse" in train(COMBINED, "no", *refs[:2], *refs[:2]).stderr
-    for weight in ("1.0", "10.0", "100.0"):
+    for weight in ("1.0", "100.0"):
         done = train(COMBINED, f"w{weight}", *refs, "--set", f"model.mse_weight={weight}")
         assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-3000:]
         assert "combined loss (w =" in done.stdout and "[selection] direct_combined|fixed" in done.stdout
@@ -223,50 +282,67 @@ def test_scripts_compare_with_both_references_and_choose_the_weight(tmp_path):
     history = pd.read_csv(run / "history_fixed.csv")
     assert {"train_rank_loss", "train_mse", "val_rank_loss", "val_loss_all", "val_combined_loss"} <= set(history.columns)
 
-    out = tmp_path / "weight.json"
-    args = ["--ranking-run", str(tmp_path / "rank"), "--combined-run", str(run), "--combined-run", str(tmp_path / "w100.0"),
-            "--combined-run", str(tmp_path / "w10.0"),
-            "--output", str(out)]
-    (run / "evaluation_holdout.csv").unlink()                                # the choice must not need the extra series
-    chosen = _run(SELECT, args)
-    assert chosen.returncode == 0 and "SELECTED mse_weight" in chosen.stdout, chosen.stderr[-2000:]
-    result = json.loads(out.read_text())
-    incomplete = _run(SELECT, args[:6] + args[8:])
-    assert incomplete.returncode != 0 and "no run for mse_weight [10.0]" in incomplete.stderr
-    small = _run(SELECT, [*args[:6], "--output", str(tmp_path / "small.json"), "--partial"])
-    assert small.returncode == 0 and "PARTIAL CHECK" in small.stdout and "SELECTED" not in small.stdout
-    assert set(result["weights"]) == {"1.0", "10.0", "100.0"} and result["max_drop"] == 0.01
-    for v in result["weights"].values():
-        assert set(v["x0_mse"]) == {"medium_degree", "random"}
-        assert "fingerprints of removed citations and candidates" in v["same_examples_checked_by"]
-    assert "two runs with mse_weight" in _run(SELECT, args[:4] + args[2:]).stderr
-    assert "expected the loss candidate_ranking" in _run(SELECT, ["--ranking-run", str(tmp_path / "mse"), *args[2:]]).stderr
-
-    # the same identities and counts, but another removed citation in one example: refused
-    import shutil
-    prints = pd.read_csv(run / "example_fingerprints.csv")
-    assert len(prints) == len(pd.read_csv(run / "communities.csv")) and set(prints["group"]) == {"train", "validation", "holdout"}
-    changed = tmp_path / "changed"
-    shutil.copytree(run, changed)
-    row = prints.index[prints["group"] == "validation"][0]
-    prints.loc[row, "removed_sha256"] = "0" * 64
-    prints.to_csv(changed / "example_fingerprints.csv", index=False)
-    refused = _run(SELECT, [*args[:2], "--combined-run", str(changed), "--output", str(out)])
-    assert refused.returncode != 0 and "removed citations or candidates" in refused.stderr
-    # a run without the file (older) is still checked by the visible neighbourhoods
-    (changed / "example_fingerprints.csv").unlink()
-    older = _run(SELECT, [*args[:2], "--combined-run", str(changed), "--output", str(out), "--partial"])
-    assert older.returncode == 0 and "fingerprints" not in out.read_text()
-    table = pd.read_csv(changed / "communities.csv")
-    table.loc[0, "cache_key"] = "0" * 64
-    table.to_csv(changed / "communities.csv", index=False)
-    assert "visible damaged neighbourhoods" in _run(SELECT, [*args[:2], "--combined-run", str(changed), "--output",
-                                                             str(out)]).stderr
-
     # the ranking model trained with ANOTHER seed: refused as --reference-run, compared after the run
     seeded = train(RANK, "seed", "--set", "denoiser.seed=5")
     assert seeded.returncode == 0, seeded.stderr[-2000:]
     assert "[denoiser] differs" in train(RANK, "no3", "--set", "denoiser.seed=5", *refs[:2]).stderr
+    for weight in ("1.0", "100.0"):
+        done = train(COMBINED, f"w{weight}_seed", "--set", f"model.mse_weight={weight}", "--set", "denoiser.seed=5")
+        assert done.returncode == 0, done.stderr[-3000:]
+    default = HD.load_pilot_config(RANK).denoiser.seed
+    rule = tmp_path / "rule.toml"
+    rule.write_text(f"level = 0.3\nmax_recovery_drop = 0.01\nmse_weights = [1.0, 100.0]\ntraining_seeds = [{default}, 5]\n")
+    out = tmp_path / "weight.json"
+
+    def choose(ranking=("rank", "seed"), combined=("w1.0", "w100.0", "w1.0_seed", "w100.0_seed"), *more):
+        return _run(SELECT, [*(a for n in ranking for a in ("--ranking-run", str(tmp_path / n))),
+                             *(a for n in combined for a in ("--combined-run", str(tmp_path / n))),
+                             "--rule", str(rule), "--output", str(out), *more])
+
+    for name in ("w1.0", "seed"):
+        (tmp_path / name / "evaluation_holdout.csv").rename(tmp_path / f"{name}_holdout.csv")     # never needed
+    chosen = choose()
+    assert chosen.returncode == 0 and "SELECTED mse_weight" in chosen.stdout and "MEAN DROP over 2 seeds" in chosen.stdout, \
+        chosen.stderr[-2000:]
+    for name in ("w1.0", "seed"):
+        (tmp_path / f"{name}_holdout.csv").rename(tmp_path / name / "evaluation_holdout.csv")
+    result = json.loads(out.read_text())
+    assert set(result["weights"]) == {"1.0", "100.0"} and result["runs_without_fingerprints"] == []
+    for v in result["weights"].values():
+        assert set(v["per_seed"]) == {str(default), "5"}
+        for seed, block in v["per_seed"].items():
+            assert set(block["x0_mse"]) == {"medium_degree", "random"}
+            for attack, drop in block["drop"].items():                       # paired with the same seed's ranking run
+                assert drop == pytest.approx(result["ranking_recovery"][seed][attack] - block["recovery"][attack])
+    assert len(result["checked_against_first_ranking_run_by"]) == 5
+    few = choose(combined=("w1.0", "w100.0", "w1.0_seed"))
+    assert few.returncode != 0 and "mse_weight 100 with seed 5" in few.stderr
+    small = choose(("rank", "seed"), ("w1.0",), "--partial")
+    assert small.returncode == 0 and "PARTIAL CHECK" in small.stdout and "SELECTED" not in small.stdout
+    assert "two ranking_plus_mse runs" in choose(combined=("w1.0", "w1.0")).stderr
+    assert "expected the loss candidate_ranking" in choose(ranking=("mse",)).stderr
+
+    # the same identities and counts, but another removed citation in one example: refused
+    import shutil
+    prints = pd.read_csv(run / "example_fingerprints.csv")
+    assert len(prints) == len(pd.read_csv(run / "communities.csv"))
+    assert set(prints["group"]) == {"train", "validation", "holdout"}
+    changed = tmp_path / "changed"
+    shutil.copytree(run, changed)
+    prints.loc[prints.index[prints["group"] == "validation"][0], "removed_sha256"] = "0" * 64
+    prints.to_csv(changed / "example_fingerprints.csv", index=False)
+    rest = ("w100.0", "w1.0_seed", "w100.0_seed")
+    assert "removed citations or candidates" in choose(combined=("changed", *rest)).stderr
+    # an older ranking run without the file must not hide a mismatch between the runs that have it
+    kept = (tmp_path / "rank" / "example_fingerprints.csv").rename(tmp_path / "kept.csv")
+    assert "removed citations or candidates" in choose(combined=("changed", *rest)).stderr
+    older = choose()
+    assert older.returncode == 0 and "NOTE: no direct fingerprints" in older.stdout
+    kept.rename(tmp_path / "rank" / "example_fingerprints.csv")
+    table = pd.read_csv(changed / "communities.csv")
+    table.loc[0, "cache_key"] = "0" * 64
+    table.to_csv(changed / "communities.csv", index=False)
+    assert "visible damaged neighbourhoods" in choose(combined=("changed", *rest)).stderr
     compare = _run(SCRIPT.with_name("hepth_compare_runs.py"), [
         "--run-a", str(tmp_path / "seed"), "--run-b", str(tmp_path / "mse"), "--output", str(out)])
     assert compare.returncode == 0 and "different training seeds" in compare.stdout, compare.stderr[-2000:]

@@ -1,0 +1,11 @@
+# hypstab - HepTh: the rule that chooses model.mse_weight of the combined direct model (scripts/hepth_select_mse_weight.py).
+# Every combined run is compared with the pure ranking run of the SAME training seed, on the same damages and candidates.
+# Chosen: the largest weight whose drop of the realised recovery, averaged over the seeds, is at most max_recovery_drop in
+# EVERY attack. VALIDATION only; the extra series are a consistency check after the choice; the test windows stay closed.
+# HISTORY: the first version of the rule used one seed. Changed to the mean over three seeds on 2026-12-16 (students +
+# second chat) AFTER the spread between the ranking seeds was seen (up to 3 points) and BEFORE any result of a weight.
+
+level = 0.3                                          # the primary damage level
+max_recovery_drop = 0.01                             # one percentage point [our choice, NO SOURCE]
+mse_weights = [1.0, 10.0, 100.0]                     # all needed [NO SOURCE]
+training_seeds = [20261219, 20261222, 20261223]      # all needed; the three ranking seeds, none left out
