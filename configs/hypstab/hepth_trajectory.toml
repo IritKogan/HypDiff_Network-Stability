@@ -1,0 +1,13 @@
+# hypstab - DIAGNOSTIC: recovery, x0 MSE and correction size along the full chain of ONE saved epoch of a finished conditional
+# diffusion run (students + second chat, 2026-12-17). No training, no choice of a step or an epoch, never the test windows. Run with
+# scripts/hepth_conditional_trajectory.py. The level, the bootstrap and the margin come from the run's own config.
+
+epoch = 20                               # fixed before the check: the last saved epoch, best first step, worst chain
+steps = [999, 900, 800, 700, 600, 500, 400, 300, 200, 100, 50, 0]        # measured points, fixed before the check [NO SOURCE]; the
+                                         # chain itself takes every one of the 1000 steps
+noise_seeds = [20261229, 20261230]       # the run's epoch-check seed and its result seed; both reported, none selected
+
+[consistency]                            # fixed before the check [NO SOURCE]
+max_first_step_difference = 0.001        # per seed and attack: first step against the first-step check. Larger = STOP before the chains
+min_same_hits = 0.99                     # result seed: share of examples with the saved number of recovered citations. Lower = STOP
+max_chain_end_difference = 0.005         # epoch-check seed: end of the chain against the run's epoch_check, pooled. Larger = flagged
