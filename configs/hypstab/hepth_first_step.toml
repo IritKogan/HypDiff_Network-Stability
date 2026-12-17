@@ -1,0 +1,10 @@
+# hypstab - DIAGNOSTIC: the first prediction (t = T-1) of saved epochs of a finished conditional diffusion run (students +
+# second chat, 2026-12-17). No training, no choice of an epoch, never the test windows. Run with
+# scripts/hepth_conditional_first_step.py. The noise seeds, the level, the bootstrap and the margin come from the run's own config.
+
+epochs = [5, 10, 20]                     # saved snapshots, fixed before the check; the run's chosen epoch is always added
+
+[reproduction]                           # fixed before the check [NO SOURCE]
+max_recovery_difference = 0.001          # chosen epoch, first step, per attack: new against saved recovery. Larger = STOP
+min_same_repairs = 0.99                  # the same: share of examples with exactly the saved added edges. Lower = STOP
+max_short_chain_difference = 0.005       # every epoch: short chain against the run's epoch_check, pooled. Larger = flagged
