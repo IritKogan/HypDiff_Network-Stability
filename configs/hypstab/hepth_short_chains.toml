@@ -1,0 +1,16 @@
+# hypstab - DIAGNOSTIC: new SHORT chains from noise with the weights of one saved epoch of a finished conditional diffusion run (students +
+# second chat, 2026-12-17). No training, never the test windows. Run with scripts/hepth_conditional_short_chains.py.
+# THE STEPS WERE CHOSEN AFTER the trajectory of the same epoch had been seen on the SAME validation examples: exploratory, and the best of
+# the three is not a result. [NO SOURCE]
+
+epoch = 20
+noise_seeds = [20261229, 20261230]       # the run's epoch-check seed and its result seed: not independent training seeds
+
+[routes]                                 # the steps the network is asked at; the result is always its x0 prediction at the LAST one
+to_end = [999, 500, 0]
+stopped = [999, 800, 600]                # the prediction of x0 at step 600, never the noisy state x_600
+stopped_then_end = [999, 800, 600, 0]    # the same route with one more step: isolates the passage from 600 to 0
+
+[consistency]                            # as in hepth_trajectory.toml [NO SOURCE]
+max_first_step_difference = 0.001        # per seed and attack: first step against the saved one. Larger = STOP
+min_same_hits = 0.99                     # result seed: share of examples with the saved NUMBER of recovered citations. Lower = STOP
