@@ -7,11 +7,13 @@ import json
 import sys
 import tomllib
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from hypstab.collection import hepth as H
 from hypstab.collection import hepth_conditional as HC
+from hypstab.collection import hepth_encoder as HE
 from hypstab.config import ConfigError
 
 from tests.hypstab_tests.test_hepth_conditional import COMBINED, COND, CSCRIPT, T
@@ -58,6 +60,24 @@ def test_reading_needs_both_seeds_and_a_drop_that_lasts(script):
     assert all(v["lasting_drop"] is None for v in none.values())
 
 
+def test_end_check_compares_edge_sets_by_example(script):
+    row = {"window": 0, "attack": "random", "level": 0.3, "series": 0, "centre": 3, "m": 2, "added_keys": [10, 20]}
+    other = {**row, "centre": 4, "added_keys": [30, 40]}
+    reordered = [{**other, "added_keys": [40, 30]}, {**row, "added_keys": [20, 10]}]
+    result = script.compare_final_repairs([row, other], reordered)
+    assert result["different_sets"] == 0 and result["order_only"] == 2
+    changed = script.compare_final_repairs([row], [{**row, "added_keys": [10, 21]}], [{10: 5.0, 20: 3.0001, 21: 3.0, 22: 0.0}],
+                                           [{10: 5.0, 20: 2.9999, 21: 3.0, 22: 0.0}])
+    assert changed["different_sets"] == changed["exchanged_edges"] == 1 and changed["max_abs_score_difference"] == pytest.approx(0.0002)
+    d = changed["differences"][0]
+    assert d["only_in_step_0"] == [20] and d["only_in_final"] == [21] and d["score_range_of_the_candidates"] == 5
+    assert d["scores_in_step_0"] == {"20": 3.0001, "21": 3.0} and d["scores_in_final"] == {"20": 2.9999, "21": 3.0}
+    with pytest.raises(ValueError, match="examples differ"):
+        script.compare_final_repairs([row], [{**row, "centre": 999}])
+    with pytest.raises(ValueError, match="different candidates"):
+        script.compare_final_repairs([row], [row], [{10: 1.0}], [{11: 1.0}])
+
+
 def test_example_lists_must_be_identical(script):
     rows = [{"window": w, "attack": a, "level": 0.3, "series": 0, "centre": c, "m": 4} for a in H.ATTACKS for w in range(6) for c in range(20)]
     assert script.same_examples(rows, rows[::-1]) is None
@@ -67,7 +87,7 @@ def test_example_lists_must_be_identical(script):
     assert "1 only among the saved" in script.same_examples(rows, [{**rows[0], "m": 5}, *rows[1:]])
 
 
-def test_script_on_a_finished_run(tmp_path):
+def test_script_on_a_finished_run(tmp_path, script, monkeypatch, capsys):
     path, papers, rows = _write_synthetic(tmp_path)
     enc = _run(SCRIPT.with_name("hepth_encoder.py"), [
         "--config", str(CONFIG), "--edges", str(path), "--run-dir", str(tmp_path / "enc"),
@@ -144,6 +164,89 @@ def test_script_on_a_finished_run(tmp_path):
         assert "READING WITHHELD" in result.stdout and "early_rise" not in result.stdout and "[NOT VALID" in result.stdout
         assert len(pd.read_csv(tmp_path / name / "trajectory.csv")) == len(table)
     (first / "summary.json").write_text(summary)
+
+    # as on a GPU: the diagnostics' own encoding gives slightly other scores at step 0 than the chain's output; h2: ONE wrong edge is
+    # exchanged for another wrong one in one example, so the recovery is exactly the same
+    original = HC.StepDiagnostics.batch
+    for name in ("h1", "h2"):
+        def batch(self, *a, name=name, **k):
+            original(self, *a, **k)
+            own = self.scores[0, "own"]
+            if name == "h1":
+                self.scores[0, "own"] = {i: x * (1 + 1e-12) for i, x in own.items()}
+                return
+            for i, e in enumerate(self.examples):
+                added = HE.evaluate([e], [own[i]], 20261217, "x")[0]["added_keys"]
+                keys = H.undirected_keys(e.ex.nodes[e.ex.candidates[:, 0]], e.ex.nodes[e.ex.candidates[:, 1]], e.node_count)
+                wrong = np.flatnonzero(e.ex.label == 0)
+                inside, outside = wrong[np.isin(keys[wrong], added)], wrong[~np.isin(keys[wrong], added)]
+                if len(inside) and len(outside):
+                    own[i] = own[i].copy()
+                    own[i][inside[0]], own[i][outside[0]] = own[i].min() - 1, own[i].max() + 1
+                    return
+        monkeypatch.setattr(HC.StepDiagnostics, "batch", batch)
+        monkeypatch.setattr(sys, "argv", ["x", "--config", str(tmp_path / f"e{chosen}.toml"), "--run", str(run), "--first-step", str(first),
+                                          "--encoder-run", str(tmp_path / "enc"), "--output", str(tmp_path / name), "--allow-smoke"])
+        script.main()
+        s, text_out = json.loads((tmp_path / name / "summary.json").read_text()), capsys.readouterr().out
+        checks = [json.loads((tmp_path / name / f"end_check_noise_{seed}.json").read_text()) for seed in (20261229, 20261230)]
+        assert all(v["step_0"] == v["final"] for c in checks for v in c["recovery"].values())                      # in both cases
+        assert s["end_of_chain"] == out[chosen]["end_of_chain"]                                                    # the chain's own output
+        each = [pd.read_csv(tmp_path / folder / "examples.csv") for folder in (name, f"e{chosen}")]
+        assert each[0]["realised_hits"].tolist() == each[1]["realised_hits"].tolist()
+        if name == "h1":
+            assert s["reading"] == out[chosen]["reading"] and s["seeds_not_valid"] == [] and checks[0]["max_abs_score_difference"] > 0
+        else:
+            assert all(c["different_sets"] == 1 and c["exchanged_edges"] == 1 for c in checks)
+            assert s["reading"] is None and "READING WITHHELD" in text_out and "early_rise" not in text_out
+            assert s["seeds_not_valid"] == [20261229, 20261230] and "adds other edges" in s["reading_withheld"]
+
+    # the diagnostics' scores are twice the chain's: the same order and edges, another ranking loss. A row of trajectory.csv must not mix
+    # the two routes: its loss AND its recovery come from the diagnostics; the chain's output has its own values, unchanged
+    def doubled(self, denoiser, model, *a, **k):
+        plain = model.edge_logits
+        model.edge_logits = lambda points, pairs: 2 * plain(points, pairs)
+        try:
+            original(self, denoiser, model, *a, **k)
+        finally:
+            del model.edge_logits
+    monkeypatch.setattr(HC.StepDiagnostics, "batch", doubled)
+    monkeypatch.setattr(sys, "argv", [*sys.argv[:-2], str(tmp_path / "h3"), "--allow-smoke"])
+    script.main()
+    s, normal = (json.loads((tmp_path / name / "summary.json").read_text()) for name in ("h3", f"e{chosen}"))
+    assert s["reading"] == normal["reading"] and s["end_of_chain"] == normal["end_of_chain"]
+    h3, compared = pd.read_csv(tmp_path / "h3" / "trajectory.csv"), 0
+    for seed in (20261229, 20261230):
+        mine, usual = (json.loads((tmp_path / name / f"end_check_noise_{seed}.json").read_text()) for name in ("h3", f"e{chosen}"))
+        assert mine["different_sets"] == mine["order_only"] == 0 and mine["max_abs_score_difference"] > 0
+        for attack, v in mine["rank_loss"].items():
+            row = h3[(h3.noise_seed == seed) & (h3.step == 0) & (h3.source == "own") & (h3.attack == attack)].iloc[0]
+            assert row.recovery_realised == pytest.approx(mine["recovery"][attack]["step_0"])
+            assert v["final"] == usual["rank_loss"][attack]["final"]
+            if v["step_0"] is not None:
+                compared += 1
+                assert row.rank_loss == pytest.approx(v["step_0"], rel=1e-5) and abs(v["step_0"] - v["final"]) > 1e-3
+                assert usual["rank_loss"][attack]["step_0"] == pytest.approx(v["final"], rel=1e-5)
+    assert compared
+
+    # the diagnostics' step 0 recovers more than the chain's output: its row must show ITS recovery, not the one of the output
+    def better(self, *a, **k):
+        original(self, *a, **k)
+        self.scores[0, "own"] = {i: (self.examples[i].ex.label == 1).astype(float) for i in self.scores[0, "own"]}
+    monkeypatch.setattr(HC.StepDiagnostics, "batch", better)
+    monkeypatch.setattr(sys, "argv", [*sys.argv[:-2], str(tmp_path / "h4"), "--allow-smoke"])
+    script.main()
+    h4, other = pd.read_csv(tmp_path / "h4" / "trajectory.csv"), 0
+    s = json.loads((tmp_path / "h4" / "summary.json").read_text())
+    assert s["end_of_chain"] == normal["end_of_chain"] and s["reading"] is None
+    for seed in (20261229, 20261230):
+        check = json.loads((tmp_path / "h4" / f"end_check_noise_{seed}.json").read_text())
+        for attack, v in check["recovery"].items():
+            row = h4[(h4.noise_seed == seed) & (h4.step == 0) & (h4.source == "own") & (h4.attack == attack)].iloc[0]
+            assert row.recovery_realised == pytest.approx(v["step_0"])
+            other += v["step_0"] > v["final"]
+    assert other
+    monkeypatch.undo()
     assert out[chosen]["reading"] is not None and out[chosen]["reading_withheld"] is None and out[chosen]["seeds_not_valid"] == []
 
     saved = pd.read_csv(first / "first_step.csv")

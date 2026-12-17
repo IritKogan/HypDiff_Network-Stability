@@ -14,9 +14,13 @@ scripts/hepth_conditional_first_step.py for that run. Both are read, never writt
 3. Per noise seed the whole chain (every step). At the fixed steps, per attack: realised recovery of the prediction, ranking loss, and x0 MSE
    and mean squared correction (prediction - condition) for the centre / the candidates / the whole neighbourhood. The same from a state
    built with the TARGET (as in training) and from the CONDITION, by the run's own StepDiagnostics.
+   Every row of trajectory.csv, step 0 included, holds only values of the diagnostics' own encoding: recovery, loss, MSE and correction belong
+   together. The chain's own output is evaluated apart (end_check_noise_*.json, end_of_chain).
 4. CONSISTENCY, end of the chain: with the epoch-check seed the pooled recovery is compared with the run's saved full chain (else flagged).
    Agreement of pooled values is a consistency check, not a proof that every repair is identical. When it fails or there is no saved
-   value, the data are kept for inspection, that seed is marked as not valid and NO joint reading of the two seeds is made.
+   value, or when step 0 as measured adds another SET of edges than the chain's own output in any example, the data are kept for
+   inspection (end_check_noise_*.json lists the exchanged edges and their scores), that seed is marked as not valid and NO joint reading
+   of the two seeds is made.
 
 READING, fixed before the results. Every step is compared with the FIRST step of the same seed and attack (paired, whole-window bootstrap).
   early_rise      steps whose interval is above 0 with BOTH seeds in the same attack
@@ -24,7 +28,7 @@ READING, fixed before the results. Every step is compared with the FIRST step of
 Many steps are looked at on the same validation examples, one training seed: a rise can be chance, and the best step is NOT a result of the
 experiment. An early fall does not show that another training (variant B) fails, a rise does not show that a short chain generalises or
 beats the direct model. The seeds share their examples: they are not independent replications.
-Outputs: trajectory.csv, differences.csv, examples.csv, consistency.json, summary.json.
+Outputs: trajectory.csv, differences.csv, examples.csv, end_check_noise_*.json, consistency.json, summary.json.
 """
 
 from __future__ import annotations
@@ -116,6 +120,56 @@ def same_examples(new: list[dict], saved: list[dict]) -> str | None:
     if set(a) != set(b):
         return f"{len(set(a) - set(b))} examples missing from the saved ones, {len(set(b) - set(a))} only among the saved ones"
     return None
+
+
+def compare_final_repairs(own: list[dict], final: list[dict], own_scores: list[dict] | None = None,
+                          final_scores: list[dict] | None = None) -> dict:
+    """The last step as the diagnostics measured it (own) against the chain's output (final): the SETS of added edges of every example; the
+    ranking order is not part of a repair (second chat). An equal recovery is not enough: another wrong edge, or opposite changes in two
+    examples, leave it unchanged. The two routes encode the graphs separately; on a GPU that can change the last digits of a score.
+    With the scores ({edge: score} per row) the size of the difference, and for every changed example the scores of the exchanged edges."""
+    problem = same_examples(own, final)
+    if problem:
+        raise ValueError(f"the final examples differ: {problem}")
+    key = lambda r: (int(r["window"]), str(r["attack"]), round(float(r["level"]), 6), int(r["series"]), int(r["centre"]))     # noqa: E731
+    other, changed, order_only, largest = {key(r): i for i, r in enumerate(final)}, [], 0, []
+    for i, a in enumerate(own):
+        j = other[key(a)]
+        b = final[j]
+        x, y = (own_scores[i], final_scores[j]) if own_scores is not None else ({}, {})
+        if x.keys() != y.keys():
+            raise ValueError("the two routes scored different candidates")
+        gap = max((abs(x[e] - y[e]) for e in x), default=0.0)
+        largest.append(gap)
+        out, into = sorted(set(a["added_keys"]) - set(b["added_keys"])), sorted(set(b["added_keys"]) - set(a["added_keys"]))
+        if out or into:
+            row = {**dict(zip(("window", "attack", "level", "series", "centre"), key(a))), "k": len(a["added_keys"]),
+                   "only_in_step_0": out, "only_in_final": into}
+            if x:
+                row.update(max_abs_score_difference=gap, score_range_of_the_candidates=max(y.values()) - min(y.values()),
+                           scores_in_step_0={str(e): x[e] for e in out + into}, scores_in_final={str(e): y[e] for e in out + into})
+            changed.append(row)
+        elif a["added_keys"] != b["added_keys"]:
+            order_only += 1
+    return {"examples": len(own), "different_sets": len(changed), "exchanged_edges": sum(len(c["only_in_final"]) for c in changed),
+            "order_only": order_only, "max_abs_score_difference": max(largest, default=0.0) if own_scores is not None else None,
+            "differences": changed}
+
+
+def edge_scores(examples: list, scores: list) -> list[dict]:
+    """{undirected edge key: score} per example, with the keys of HE.evaluate."""
+    out = []
+    for e, s in zip(examples, scores, strict=True):
+        c = e.ex.candidates
+        out.append(dict(zip(H.undirected_keys(e.ex.nodes[c[:, 0]], e.ex.nodes[c[:, 1]], e.node_count).tolist(), map(float, s))))
+    return out
+
+
+def rank_loss(examples: list, scores: list, attack: str) -> float | None:
+    """Mean ranking loss of the rankable examples of one attack, as StepDiagnostics; None when there is none."""
+    losses = [float(HD.example_ranking_loss(torch.as_tensor(s, dtype=torch.float64), e.ex.label))
+              for e, s in zip(examples, scores, strict=True) if e.attack == attack and HD.rankable(e)]
+    return float(np.mean(losses)) if losses else None
 
 
 def reading(differences: list[dict], steps: tuple[int, ...], seeds: tuple[int, ...], margin: float) -> dict:
@@ -235,19 +289,18 @@ def main() -> None:
 
     # ---- 3. the whole chain per noise seed, measured at the fixed steps
     schedule = HC.schedule_of(cfg, base.geometry.curvature)
-    table, differences, per_example, seconds, end = [], [], [], {}, {}
+    table, differences, per_example, seconds, end, measured = [], [], [], {}, {}, {}
     for seed in conf.noise_seeds:
         began, diag = time.time(), HC.StepDiagnostics(cfg, base, schedule)
         final = HC.conditional_pass(net, model, examples, parts, cfg, base, device, seed, False, diag, log, f"noise {seed}", meter)
+        output = final["cond_diffusion"][0]
         table += [{"noise_seed": seed, **row} for row in diag.finish()["steps"]]
         rows = []
         for step in conf.steps:
             by = diag.scores[step, "own"]
             rows += HE.evaluate(diag.examples, [by[i] for i in range(len(diag.examples))], tie, f"t{step}")
-        last = [r for r in rows if r["method"] == "t0"]
-        if [r["added_keys"] for r in last] != [r["added_keys"] for r in HE.evaluate(examples, final["cond_diffusion"][0], tie, "end")]:
-            raise RuntimeError("the prediction at step 0 is not the output of the chain")
-        end[seed] = {**{a: FS.recovery(last, a) for a in H.ATTACKS}, "pooled": FS.recovery(last)}
+        output_rows = HE.evaluate(examples, output, tie, "output")           # the chain's own output: kept apart from the measured steps
+        end[seed] = {**{a: FS.recovery(output_rows, a) for a in H.ATTACKS}, "pooled": FS.recovery(output_rows)}
         for step in conf.steps[1:]:
             for name, block in HD.paired_bootstrap(rows, f"t{step}", f"t{T - 1}", cfg.comparison).items():
                 differences.append({"noise_seed": seed, "attack": name.split("|")[0], "step": step, **HC.describe_difference(block, margin)})
@@ -257,23 +310,40 @@ def main() -> None:
         pd.DataFrame(table).to_csv(out_dir / "trajectory.csv", index=False)
         pd.DataFrame(differences).to_csv(out_dir / "differences.csv", index=False)
         pd.DataFrame(per_example).to_csv(out_dir / "examples.csv", index=False)
+        step_0 = [diag.scores[0, "own"][i] for i in range(len(diag.examples))]          # only now: the data of this chain are on disk
+        step_0_rows = [r for r in rows if r["method"] == "t0"]
+        check = compare_final_repairs(step_0_rows, output_rows, edge_scores(diag.examples, step_0), edge_scores(examples, output))
+        check["recovery"] = {a: {"step_0": FS.recovery(step_0_rows, a), "final": end[seed][a]} for a in H.ATTACKS}
+        check["rank_loss"] = {a: {"step_0": rank_loss(diag.examples, step_0, a), "final": rank_loss(examples, output, a)} for a in H.ATTACKS}
+        ES.atomic_write_text(out_dir / f"end_check_noise_{seed}.json", json.dumps(check, indent=2))
+        measured[seed] = {k: v for k, v in check.items() if k != "differences"}
+        log(f"CONSISTENCY step 0 against the output of the chain, noise {seed}: other edges in {check['different_sets']} of {check['examples']} "
+            f"examples ({check['exchanged_edges']} edges exchanged), only another order in {check['order_only']}, largest score difference "
+            f"{check['max_abs_score_difference']:.3g} -> {'DIFFERENT' if check['different_sets'] else 'ok'}; ranking loss step 0 / output "
+            + ", ".join(f"{a} {v['step_0']} / {v['final']}" for a, v in check["rank_loss"].items()))
 
     # ---- 4. end of the chain against the run's epoch check, outputs
     chain_end = {"noise_seed": check_seed, "new_pooled": end[check_seed]["pooled"], "saved_pooled": saved_check["saved_full_chain_pooled"]}
     chain_end["consistent"] = None if chain_end["saved_pooled"] is None else bool(
         abs(chain_end["new_pooled"] - chain_end["saved_pooled"]) <= conf.consistency.max_chain_end_difference + 1e-12)
-    ES.atomic_write_text(out_dir / "consistency.json", json.dumps({"first_step": first_checks, "chain_end": chain_end}, indent=2))
-    valid = chain_end["consistent"] is True                                  # False and "no saved value" both withhold the joint reading
-    withheld = None if valid else "the end of the chain is not consistent with the saved value" if chain_end["consistent"] is False else \
+    ES.atomic_write_text(out_dir / "consistency.json", json.dumps(
+        {"first_step": first_checks, "step_0_measurement": {str(k): v for k, v in measured.items()}, "chain_end": chain_end}, indent=2))
+    unmeasured = [seed for seed in conf.noise_seeds if measured[seed]["different_sets"]]
+    not_valid = sorted({*unmeasured, *([] if chain_end["consistent"] is True else [check_seed])})
+    valid = not not_valid                                                    # one seed that is not valid withholds the joint reading
+    withheld = None if valid else f"step 0 as measured adds other edges than the output of the chain (noise {unmeasured}), see " \
+        "end_check_noise_*.json" if unmeasured else \
+        "the end of the chain is not consistent with the saved value" if chain_end["consistent"] is False else \
         "the run saved no full-chain value to check against"
     summary = {"purpose": "diagnostic of a finished run; no step or epoch is chosen and the run's result does not change", "argv": sys.argv,
                "git": git_info(), "code_state": ES.code_state(), "versions": library_versions(), "device": str(device), "run": str(run),
                "first_step": str(first_dir), "epoch": conf.epoch, "chosen_epoch_of_the_run": chosen, "steps": list(conf.steps),
                "weights_sha256": ES.file_sha256(weights), "level": level, "examples": len(examples), "result_seed": result_seed,
-               "epoch_check_seed": check_seed, "consistency": {"first_step": first_checks, "chain_end": chain_end}, "end_of_chain": end,
+               "epoch_check_seed": check_seed, "consistency": {"first_step": first_checks, "chain_end": chain_end,
+                                                         "step_0_measurement": {str(k): v for k, v in measured.items()}}, "end_of_chain": end,
                "direct_combined": {r["attack"]: r["recovery_realised"] for r in old["table"] if r["method"] == "direct_combined"},
                "reading": reading(differences, conf.steps, conf.noise_seeds, margin) if valid else None, "reading_withheld": withheld,
-               "seeds_not_valid": [] if valid else [check_seed], "practical_margin": margin, "peaks": meter.peak,
+               "seeds_not_valid": not_valid, "practical_margin": margin, "peaks": meter.peak,
                "seconds_per_chain": seconds, "seconds": time.time() - started,
                "notes": ["validation windows only", "many steps looked at on the same examples: the best step is not a result",
                          "the two noise seeds share examples and weights: not independent replications",
@@ -285,7 +355,7 @@ def main() -> None:
     for seed in conf.noise_seeds:
         for attack in H.ATTACKS:
             log(f"NOISE {seed} ({'result' if seed == result_seed else 'epoch check'} seed), {attack}"
-                f"{'' if valid or seed != check_seed else ' [NOT VALID, for inspection only]'}, direct model "
+                f"{'' if seed not in not_valid else ' [NOT VALID, for inspection only]'}, direct model "
                 f"{summary['direct_combined'].get(attack, float('nan')):.3f}; MSE and correction: centre / candidates / all")
             for r in [r for r in table if (r["noise_seed"], r["attack"], r["source"]) == (seed, attack, "own")]:
                 d = diff.get((seed, attack, r["step"]))
